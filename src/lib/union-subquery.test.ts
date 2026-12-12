@@ -192,3 +192,115 @@ describe('UNION のサブクエリの要約', () => {
     );
   });
 });
+
+describe('括弧で囲んだ SELECT の集合演算を、さらに括弧の中に書いた形', () => {
+  function errorOf(sql: string) {
+    const result = parseOracleQuery(sql);
+    if (result.success) throw new Error(`解析できてしまった: ${sql}`);
+    return result.error;
+  }
+
+  it.each([
+    ['IN', 'SELECT id FROM users WHERE id IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
+    ['NOT IN と UNION ALL', 'SELECT id FROM users WHERE id NOT IN ((SELECT a FROM x) UNION ALL (SELECT b FROM y))', 'UNION ALL'],
+    ['MINUS', 'SELECT id FROM users WHERE id IN ((SELECT a FROM x) MINUS (SELECT b FROM y))', 'MINUS'],
+    ['= ANY', 'SELECT id FROM users WHERE id = ANY ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
+    ['UPDATE の SET', 'UPDATE users SET v = ((SELECT a FROM x) INTERSECT (SELECT b FROM y))', 'INTERSECT'],
+    ['DELETE の WHERE', 'DELETE FROM users WHERE id IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
+  ])('%s: 構文の誤りではなく、未対応と書き、演算子の語を指す', (_label, sql, keyword) => {
+    const error = errorOf(sql);
+    expect(error.message).toContain(`式の中のサブクエリで、括弧で囲んだ SELECT を「${keyword}」でつなぐ書き方`);
+    expect(error.message).toContain('には対応していません');
+    expect(error.message).not.toContain('構文を解釈できません');
+    expect(sql.slice(error.span!.start, error.span!.end)).toBe(keyword);
+  });
+
+  it.each([
+    ['FROM', 'SELECT * FROM (((SELECT a FROM x) UNION (SELECT b FROM y))) d'],
+    ['LEFT JOIN', 'SELECT * FROM t LEFT JOIN (((SELECT a FROM x) UNION (SELECT b FROM y))) d ON d.a = t.a'],
+  ])('%s の派生テーブルで括弧を重ねたときは、派生テーブルの書き方として案内する', (_label, sql) => {
+    const message = errorOf(sql).message;
+    expect(message).toContain('FROM の派生テーブルで');
+    expect(parseOracleQuery(sql.replace('(((', '((').replace(')))', '))')).success).toBe(true);
+  });
+
+  it('パーサーが読める形（EXISTS、括弧 1 組の派生テーブル）は、そのまま解析する', () => {
+    for (const sql of [
+      'SELECT id FROM users WHERE EXISTS ((SELECT a FROM x) UNION (SELECT b FROM y))',
+      'SELECT * FROM ((SELECT a FROM x) UNION (SELECT b FROM y)) d',
+    ]) {
+      expect(parseOracleQuery(sql).success, sql).toBe(true);
+    }
+  });
+});
+
+describe('括弧の無い集合演算を、括弧 2 組以上で囲んだ形', () => {
+  function derivedOf(sql: string) {
+    const result = parseOracleQuery(sql);
+    if (!result.success) throw new Error(`${sql}\n${result.error.message}`);
+    const derived = result.query.tables.find((table) => table.derivedQuery);
+    if (!derived) throw new Error(`派生テーブルが無い: ${sql}`);
+    return derived;
+  }
+
+  it.each([
+    ['FROM', 'SELECT * FROM ((SELECT a FROM x UNION SELECT b FROM y)) d'],
+    ['括弧 3 組と MINUS', 'SELECT * FROM (((SELECT a FROM x MINUS SELECT b FROM y))) d'],
+    ['空白を挟んだ括弧', 'SELECT * FROM ( ( SELECT a FROM x UNION SELECT b FROM y ) ) d WHERE d.a > 1'],
+    ['JOIN', 'SELECT * FROM t JOIN ((SELECT a FROM x UNION SELECT b FROM y)) d ON d.a = t.a'],
+    ['LEFT JOIN', 'SELECT * FROM t LEFT JOIN ((SELECT a FROM x UNION SELECT b FROM y)) d ON d.a = t.a'],
+    ['カンマ結合と UNION ALL', 'SELECT * FROM t, ((SELECT a FROM x UNION ALL SELECT b FROM y)) d'],
+  ])('%s: 派生テーブルの 2 本目のブランチの表も読む', (_label, sql) => {
+    const derived = derivedOf(sql);
+    expect(derived.derivedQuery!.unionBranches).toHaveLength(2);
+    expect(derived.derivedQuery!.unionBranches![1]!.query.tables.map((table) => table.table)).toEqual(['y']);
+    // 派生テーブルの範囲は、いちばん外側の括弧から別名まで
+    expect(sql.slice(derived.sourceSpan!.start, derived.sourceSpan!.end)).toMatch(/^\(\s*\(.*\)\s*\) d$/);
+  });
+
+  it('後ろの ORDER BY と FETCH FIRST は、括弧 1 組で書いたときと同じく、集合演算の結果全体に掛かるものとして読む', () => {
+    const derived = derivedOf('SELECT * FROM ((SELECT a FROM x UNION SELECT b FROM y) ORDER BY 1 FETCH FIRST 2 ROWS ONLY) d');
+    const single = derivedOf('SELECT * FROM (SELECT a FROM x UNION SELECT b FROM y ORDER BY 1 FETCH FIRST 2 ROWS ONLY) d');
+    expect(derived.derivedQuery!.unionBranches).toHaveLength(2);
+    expect(derived.derivedQuery!.limit).toBe('2');
+    expect(derived.derivedQuery!.limit).toBe(single.derivedQuery!.limit);
+    expect(derived.derivedQuery!.orderBy.map((item) => item.text)).toEqual(single.derivedQuery!.orderBy.map((item) => item.text));
+  });
+
+  it.each([
+    ['IN', 'SELECT id FROM users WHERE id IN ((SELECT a FROM x UNION SELECT b FROM y))'],
+    ['EXISTS', 'SELECT id FROM users WHERE EXISTS ((SELECT a FROM x UNION SELECT b FROM y))'],
+    ['IN と後ろの ORDER BY と FETCH FIRST', 'SELECT id FROM users WHERE id IN ((SELECT a FROM x UNION SELECT b FROM y) ORDER BY 1 FETCH FIRST 3 ROWS ONLY)'],
+    ['UPDATE の WHERE', 'UPDATE users SET v = 1 WHERE id IN ((SELECT a FROM x UNION SELECT b FROM y))'],
+    ['DELETE の WHERE', 'DELETE FROM users WHERE id IN ((SELECT a FROM x UNION SELECT b FROM y))'],
+  ])('式の中の %s でも、2 本目のブランチの表を読む', (_label, sql) => {
+    const result = parseOracleQuery(sql);
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.query.where?.label).toContain('UNION SELECT 1列 FROM y');
+  });
+
+  it('WITH の AS の後ろでも、2 本目のブランチの表を読む', () => {
+    const result = parseOracleQuery('WITH c AS ((SELECT a FROM x UNION SELECT b FROM y)) SELECT * FROM c');
+    if (!result.success) throw new Error(result.error.message);
+    expect(result.query.ctes?.[0]?.query?.unionBranches?.[1]?.query.tables.map((table) => table.table)).toEqual(['y']);
+  });
+
+  it('関数の引数の括弧（COALESCE((…))）と、文字列の中の括弧は外さない', () => {
+    for (const sql of [
+      'SELECT COALESCE(((SELECT a FROM x UNION SELECT b FROM y)), 0) FROM t',
+      "SELECT * FROM ((SELECT q'[(]' AS a FROM x UNION SELECT b FROM y)) d",
+    ]) {
+      expect(parseOracleQuery(sql).success, sql).toBe(true);
+    }
+  });
+
+  it('内側の集合演算が自分の ORDER BY や行数の制限を持ち、後ろにも続くときは、未対応と書く', () => {
+    const inner = '(SELECT a FROM x UNION SELECT b FROM y ORDER BY 1 FETCH FIRST 5 ROWS ONLY)';
+    const sql = `SELECT * FROM (${inner} ORDER BY 1 FETCH FIRST 2 ROWS ONLY) d`;
+    const result = parseOracleQuery(sql);
+    if (result.success) throw new Error('解析できてしまった');
+    expect(result.error.message).toContain('には対応していません');
+    expect(result.error.message).not.toContain('構文を解釈できません');
+    expect(sql.slice(result.error.span!.start, result.error.span!.end)).toBe(`(${inner} ORDER BY 1 FETCH FIRST 2 ROWS ONLY)`);
+  });
+});

@@ -20,6 +20,8 @@ function recordedSpans(pre: PreprocessResult): SourceSpan[] {
     ...(pre.lockingClause ? [pre.lockingClause.sourceSpan] : []),
     ...pre.tableModifiers.map((m) => m.sourceSpan),
     ...pre.orderSiblingsSpans,
+    // 結果の行を変えない括弧なので、作用説明には出さない
+    ...pre.redundantSetOperationParens,
   ];
 }
 
@@ -43,6 +45,7 @@ const REMOVED_CLAUSE_SQL = [
   'SELECT * FROM emp PARTITION (p1) e',
   "SELECT * FROM emp AS OF TIMESTAMP SYSTIMESTAMP - INTERVAL '1' HOUR e",
   'SELECT * FROM scott.emp@remote_db e',
+  'SELECT * FROM ((SELECT a FROM x UNION SELECT b FROM y)) d',
 ];
 
 describe('前処理で取り除いたもの', () => {

@@ -103,6 +103,11 @@ export interface PreprocessResult {
   tableModifiers: TableModifierInfo[];
   /** 取り除いた `ORDER SIBLINGS BY` の SIBLINGS（元 SQL の座標）。parser.ts がその ORDER BY の SELECT に持たせる */
   orderSiblingsSpans: SourceSpan[];
+  /**
+   * 集合演算を重ねて囲んだ `((SELECT … UNION SELECT …))` の括弧のうち、外したもの（元 SQL の座標）。
+   * 1 組を残して外しても結果の行は変わらないので、作用説明には出さない
+   */
+  redundantSetOperationParens: SourceSpan[];
   naturalJoinStarts: number[];
   outerJoinMarkers: OuterJoinMarker[];
   hierarchicalClauses: HierarchicalClauseInfo[];
@@ -1412,6 +1417,79 @@ function rewriteQuotedIdentifiers(state: ProcessState): void {
   }
 }
 
+const SET_OPERATOR_RE = /\b(?:UNION|INTERSECT|MINUS|EXCEPT)\b/i;
+/** この語の後ろの括弧は、関数の呼び出しの括弧ではない */
+const NON_CALL_WORD_BEFORE_PAREN_RE =
+  /^(?:AS|FROM|JOIN|UNION|INTERSECT|MINUS|EXCEPT|ALL|DISTINCT|IN|EXISTS|ANY|SOME|SELECT|WHERE|ON|AND|OR|NOT|SET|HAVING|WHEN|THEN|ELSE)$/i;
+
+/** 括弧の中身から、括弧の中の括弧を空白にしたもの（最上位の語だけが残る） */
+function flattenNestedParens(inner: string): string {
+  let flat = inner;
+  for (let previous = ''; previous !== flat; ) {
+    previous = flat;
+    flat = flat.replace(/\([^()]*\)/g, (group) => ' '.repeat(group.length));
+  }
+  return flat;
+}
+
+/** masked[openPos] の開き括弧が、関数の呼び出しの括弧（`COALESCE(`）ではないか */
+function isNonCallParen(masked: string, openPos: number): boolean {
+  let i = openPos - 1;
+  while (i >= 0 && /\s/.test(masked[i]!)) i -= 1;
+  if (i < 0 || !isWordChar(masked[i]!)) return true;
+  let start = i;
+  while (start > 0 && isWordChar(masked[start - 1]!)) start -= 1;
+  return NON_CALL_WORD_BEFORE_PAREN_RE.test(masked.slice(start, i + 1));
+}
+
+/**
+ * 括弧の無い集合演算を括弧 2 組以上で囲んだ形（`FROM ((SELECT … UNION SELECT …)) d`）の、重ねた括弧を空白にし、
+ * 空白にした括弧の元 SQL の範囲を返す。SQL パーサーはこの形を読めず、2 つ目の SELECT で構文エラーにする。
+ * Oracle の subquery の構文図では `( subquery )` を重ねて書け、集合演算の全体を囲む括弧を重ねても結果の行は変わらない。
+ * 外すのは、括弧 1 組だけを囲む括弧の組の内側（`(( … ))` の内側）。外側が関数の呼び出しの括弧（`COALESCE((…))`）なら、
+ * 内側の括弧が引数を囲んでいて、外すと意味が変わるので外さない。
+ *
+ * 後ろに ORDER BY や行数の制限が続く `((SELECT … UNION SELECT …) ORDER BY 1 FETCH FIRST 2 ROWS ONLY)` も、内側の括弧を外す。
+ * 集合演算の最後の ORDER BY は結果全体を並べ替える（Oracle Database SQL Language Reference の「The Set Operators」）ので、
+ * 内側の集合演算が自分の ORDER BY や行数の制限を持たなければ、外しても同じ意味になる。
+ * 空白にするだけなので、文字の位置は変わらない
+ */
+function unwrapRedundantSetOperationParens(state: ProcessState): SourceSpan[] {
+  const unwrapped: SourceSpan[] = [];
+  for (let changed = true; changed; ) {
+    changed = false;
+    const masked = maskNonCode(state.sql);
+    for (let open = 0; open < masked.length; open += 1) {
+      if (masked[open] !== '(' || !isNonCallParen(masked, open)) continue;
+      const outerEnd = readBalancedParenEnd(masked, open);
+      if (outerEnd == null) continue;
+      let innerOpen = open + 1;
+      while (innerOpen < outerEnd && /\s/.test(masked[innerOpen]!)) innerOpen += 1;
+      if (masked[innerOpen] !== '(') continue;
+      const innerEnd = readBalancedParenEnd(masked, innerOpen);
+      if (innerEnd == null) continue;
+      const rest = masked.slice(innerEnd, outerEnd - 1);
+      const restIsEmpty = rest.trim() === '';
+      if (!restIsEmpty && !/^\s*(?:ORDER\s+BY|OFFSET|FETCH)\b/i.test(rest)) continue;
+      // 内側の括弧をさらに重ねていれば、いちばん内側の中身で決める
+      let body = masked.slice(innerOpen + 1, innerEnd - 1).trim();
+      while (body.startsWith('(') && readBalancedParenEnd(body, 0) === body.length) body = body.slice(1, -1).trim();
+      const flatBody = flattenNestedParens(body);
+      if (!/^SELECT\b/i.test(body) || !SET_OPERATOR_RE.test(flatBody)) continue;
+      // 内側の集合演算が自分の ORDER BY や行数の制限を持てば、外すと後ろのものと重なるので外さない
+      if (!restIsEmpty && /\b(?:ORDER\s+BY|OFFSET|FETCH)\b/i.test(flatBody)) continue;
+      // どちらの場合も内側の括弧を外す。外側の括弧を残すと、派生テーブルの SQL の範囲を外側の括弧から取れる
+      for (const position of [innerOpen, innerEnd - 1]) {
+        unwrapped.push(originalSpanForProcessedRange(state, position, position + 1));
+        blankOut(state, position, position + 1);
+      }
+      changed = true;
+      break;
+    }
+  }
+  return unwrapped;
+}
+
 // ---------------------------------------------------------------------------
 
 export function preprocessSqlForParser(sql: string): PreprocessResult {
@@ -1420,6 +1498,8 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
   state.offsetLists.push(naturalJoinStarts);
 
   rewriteAlternativeQuotes(state);
+  // 行制限句を探すより前に外す。外したあとの FETCH は集合演算の最後の句として読める
+  const redundantSetOperationParens = unwrapRedundantSetOperationParens(state);
 
   const hints = collectOptimizerHints(state);
   state.anchors.push(...hints);
@@ -1482,6 +1562,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
     lockingClause,
     tableModifiers,
     orderSiblingsSpans,
+    redundantSetOperationParens,
     processedToOriginal: state.processedToOriginal,
     blankedSpans: state.blankedSpans,
     renamedFunctions,
