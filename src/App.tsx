@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnalysisResult, type TabId } from './components/AnalysisResult';
-import { IconLink, IconMonitor, IconMoon, IconSpinner, IconSun, LogoMark } from './components/Icons';
+import { IconDownload, IconLink, IconMonitor, IconMoon, IconSpinner, IconSun, LogoMark } from './components/Icons';
 import { SqlEditor, type EditorStatus } from './components/SqlEditor';
 import { WelcomePanel } from './components/WelcomePanel';
 import { useCaretSourceLink } from './hooks/useCaretSourceLink';
@@ -26,6 +26,7 @@ import {
   parseOracleQuery,
 } from './lib/parser';
 import { collectSubqueryRefsExcludingUnionBranches, type SubqueryRef } from './lib/query-utils';
+import { canOfferLocalDownload, LOCAL_HTML_FILE_NAME } from './lib/local-html';
 import { setThemePreference, type ThemePreference } from './lib/theme';
 import type { ParseError, ParsedQuery, SourceSpan } from './lib/types';
 import type { OnSourceSpanSelect } from './lib/source-link';
@@ -278,6 +279,17 @@ export default function App() {
                 <IconLink size={14} />
                 リンクをコピー
               </button>
+              {canOfferLocalDownload(window.location.protocol, import.meta.env.DEV) && (
+                <a
+                  className="btn btn--ghost btn--small app-download-btn"
+                  href={`./${LOCAL_HTML_FILE_NAME}`}
+                  download={LOCAL_HTML_FILE_NAME}
+                  title="このツールを 1 つの HTML ファイルとして保存します。保存したファイルをブラウザで開くと、インターネットにつながっていなくても使えます"
+                >
+                  <IconDownload size={14} />
+                  ローカル版をダウンロード
+                </a>
+              )}
               <div className="app-theme-switch" role="group" aria-label="配色">
                 {THEME_OPTIONS.map(({ value, label, icon: ThemeIcon }) => (
                   <button
