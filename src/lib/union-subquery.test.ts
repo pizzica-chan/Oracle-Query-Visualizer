@@ -158,3 +158,37 @@ describe('UNION / サブクエリ', () => {
     expect(subqueries).toBeGreaterThanOrEqual(1);
   });
 });
+
+describe('UNION のサブクエリの要約', () => {
+  function whereLabel(sql: string): string {
+    const result = parseOracleQuery(sql);
+    if (!result.success) throw new Error(result.error.message);
+    return result.query.where!.label;
+  }
+
+  it('IN のサブクエリが UNION ALL なら、2 本目のブランチの表も要約に出す', () => {
+    expect(
+      whereLabel('SELECT id FROM users WHERE id IN (SELECT user_id FROM orders UNION ALL SELECT user_id FROM returns WHERE kind = 1)'),
+    ).toBe('id IN (SELECT 1列 FROM orders UNION ALL SELECT 1列 FROM returns)');
+  });
+
+  it('3 本のブランチと、演算子の違い（UNION・MINUS）をそのまま出す', () => {
+    expect(
+      whereLabel('SELECT id FROM users WHERE id IN (SELECT a FROM x UNION SELECT b FROM y MINUS SELECT c FROM z)'),
+    ).toBe('id IN (SELECT 1列 FROM x UNION SELECT 1列 FROM y MINUS SELECT 1列 FROM z)');
+  });
+
+  it('EXISTS・NOT IN と、SELECT 列のサブクエリでも、2 本目のブランチを出す', () => {
+    expect(whereLabel('SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM a UNION SELECT 1 FROM b)')).toContain('UNION SELECT 1列 FROM b');
+    expect(whereLabel('SELECT 1 FROM t WHERE x NOT IN (SELECT v FROM a UNION ALL SELECT w FROM b)')).toContain('UNION ALL SELECT 1列 FROM b');
+    const select = parseOracleQuery('SELECT (SELECT MAX(v) FROM (SELECT v FROM a UNION SELECT w FROM b)) AS x, (SELECT 1 FROM a UNION SELECT 2 FROM DUAL) AS y FROM t');
+    if (!select.success) throw new Error(select.error.message);
+    expect(select.query.columns[1]!.expression).toContain('UNION SELECT 1列 FROM DUAL');
+  });
+
+  it('UNION でないサブクエリの要約は変わらない', () => {
+    expect(whereLabel('SELECT id FROM users WHERE id IN (SELECT user_id FROM orders o JOIN items i ON i.id = o.item_id)')).toBe(
+      'id IN (SELECT 1列 FROM orders)',
+    );
+  });
+});
