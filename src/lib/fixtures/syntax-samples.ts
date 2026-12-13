@@ -58,6 +58,8 @@ export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
   { name: 'INTERVAL のリテラル', sql: "SELECT SYSDATE + INTERVAL '1' DAY FROM t1" },
   { name: '代替引用符の文字列', sql: "SELECT q'[it's]' FROM t1" },
   { name: '各国語の文字列', sql: "SELECT N'ア' FROM t1" },
+  { name: '各国語の代替引用符の文字列', sql: "SELECT nq'{it's}' FROM t1" },
+  { name: '文字列の後ろの COLLATE', sql: "SELECT * FROM t1 WHERE c = 'a' COLLATE BINARY_CI" },
   { name: 'EXTRACT', sql: 'SELECT EXTRACT(YEAR FROM SYSDATE) FROM t1' },
   { name: 'TRIM の LEADING', sql: "SELECT TRIM(LEADING 'x' FROM c) FROM t1" },
   { name: 'LIKE … ESCAPE', sql: "SELECT * FROM t1 WHERE c LIKE 'a!%%' ESCAPE '!'" },

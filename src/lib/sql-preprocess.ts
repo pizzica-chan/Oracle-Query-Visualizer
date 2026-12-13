@@ -338,7 +338,9 @@ function rewriteAlternativeQuotes(state: ProcessState): void {
       if (end != null && !closed) break;
       if (end != null) {
         const body = sql.slice(start.quoteCharIndex + 2, Math.max(start.quoteCharIndex + 2, end - 2));
-        replacements.push({ start: i, end, inserted: `'${body.replace(/'/g, "''")}'` });
+        // nq'[…]' の N（各国語文字セットの文字列）は残す。落とすと N'x' と 'x' が同じ値に見える
+        const national = start.quoteCharIndex - i === 2 ? 'N' : '';
+        replacements.push({ start: i, end, inserted: `${national}'${body.replace(/'/g, "''")}'` });
         i = end;
         continue;
       }

@@ -361,7 +361,8 @@ function formatOverClause(over: any, node?: any): string {
 /** 式に付く COLLATE。表示から外すと、照合順序を変えた比較が普通の比較と同じ式に見える */
 function formatExprSuffix(node: any): string {
   let out = '';
-  const collation = node?.collate?.collate?.name;
+  // 文字列（`'a' COLLATE BINARY_CI`）では、パーサーは COLLATE を collate ではなく suffix.collate に入れる
+  const collation = node?.collate?.collate?.name ?? node?.suffix?.collate?.collate?.name;
   if (collation) out += ` COLLATE ${formatIdentifier(collation)}`;
   if (typeof node?.suffix === 'string' && node.suffix) out += ` ${node.suffix}`;
   return out;
