@@ -326,3 +326,35 @@ describe('parseOracleQuery 統計', () => {
     expect(cats.has('regression')).toBe(true);
   });
 });
+
+describe('UPDATE の SET の左辺に、スキーマ名付きの列（schema.table.column）を書いた形', () => {
+  function setClausesOf(sql: string) {
+    const result = parseOracleQuery(sql);
+    if (!result.success) throw new Error(result.error.message);
+    return result.query.setClauses ?? [];
+  }
+
+  it('構文の誤りにせず、SET の項目にスキーマ名を残す', () => {
+    expect(setClausesOf('UPDATE s.o SET s.o.v = 1').map((set) => set.label)).toEqual(['s.o.v = 1']);
+  });
+
+  it('複数の項目・空白を挟んだ形・右辺のサブクエリ・修飾の無い項目が混ざっても、項目ごとに戻す', () => {
+    const sets = setClausesOf('UPDATE s.o SET s.o.v = 1, s . o . k = (SELECT MAX(x.a) FROM x), c = 3 WHERE s.o.id > 0');
+    expect(sets.map((set) => set.label)).toEqual(['s.o.v = 1', 's.o.k = (SELECT 1列 FROM x)', 'c = 3']);
+    expect(sets.map((set) => set.schema)).toEqual(['s', 's', undefined]);
+  });
+
+  it('表の名前が "SET" でも、SET の句を見つける', () => {
+    expect(setClausesOf('UPDATE s."SET" SET s."SET".v = 1').map((set) => set.schema)).toEqual(['s']);
+  });
+
+  it('列の組への代入（SET (s.o.a, s.o.b) = (SELECT …)）でも、組の中の項目ごとに戻す', () => {
+    expect(setClausesOf('UPDATE s.o SET (s.o.a, s.o.b) = (SELECT 1, 2 FROM dual)').map((set) => set.schema)).toEqual(['s', 's']);
+  });
+
+  it('二重引用符で囲んだ名前と、文字列の中の schema.table.column = は、書いたとおりに扱う', () => {
+    expect(setClausesOf(`UPDATE "My S"."売上" SET "My S"."売上".v = 'a.b.c = 1'`).map((set) => set.label)).toEqual([
+      `"My S".売上.v = 'a.b.c = 1'`,
+    ]);
+  });
+});

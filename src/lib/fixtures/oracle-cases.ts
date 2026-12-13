@@ -622,7 +622,7 @@ FROM t WHERE t.name COLLATE BINARY_CI = 'abc'`,
   {
     name: '式の中のサブクエリを embeddedSubqueries に持つ（表示は要約のまま）',
     category: 'subquery',
-    sql: 'SELECT u.id, (SELECT MAX(o.amt) FROM orders o WHERE o.uid = u.id) AS m FROM users u',
+    sql: 'SELECT u.id, (SELECT MAX(o.amt) FROM orders o WHERE o.user_id = u.id) AS m FROM users u',
     expectSuccess: true,
     assert: (q) => {
       if (q.columns[1]?.expression !== '(SELECT 1列 FROM orders)') throw new Error(q.columns[1]?.expression);

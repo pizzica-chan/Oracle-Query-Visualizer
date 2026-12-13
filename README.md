@@ -119,6 +119,7 @@ npm run ensure-dist         # push 前: 再ビルド + 検証 + dist 同期チ�
 npm test              # ユニットテスト一式
 npm run test:dist     # ビルド + オフライン監査・JOIN 図描画テスト
 npm run check:browser # ビルド + 実際の Chrome で dist/ を操作して確認（Chrome が必要。場所は CHROME_PATH でも指定できる）
+npm run check:oracle  # テストで「Oracle で書ける」とした SQL を、Docker の Oracle Database 23ai Free で実行して確認（Docker が必要）
 ```
 
 ## 対応範囲

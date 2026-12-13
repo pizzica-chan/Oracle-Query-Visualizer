@@ -306,7 +306,7 @@ OFFSET 10 ROWS FETCH NEXT 50 ROWS ONLY`,
   {
     name: '汚いSQL: 1行に詰め込み',
     category: 'dirty',
-    sql: "SELECT u.id,o.total FROM users u INNER JOIN orders o ON o.uid=u.id WHERE u.s=1 AND o.t>0 GROUP BY u.id ORDER BY o.total FETCH FIRST 10 ROWS ONLY",
+    sql: "SELECT u.id,o.total FROM users u INNER JOIN orders o ON o.user_id=u.id WHERE u.s=1 AND o.t>0 GROUP BY u.id ORDER BY o.total FETCH FIRST 10 ROWS ONLY",
     expectSuccess: true,
     assert: (q) => {
       if (q.limit !== '10') throw new Error('limit');
@@ -707,7 +707,7 @@ SELECT id FROM t WHERE c = 3 OR d = 4`,
   {
     name: 'サブクエリ: 派生テーブル + JOIN',
     category: 'subquery',
-    sql: 'SELECT o.id FROM (SELECT id, uid FROM users) t JOIN orders o ON o.user_id = t.uid',
+    sql: 'SELECT o.id FROM (SELECT id, user_id FROM users) t JOIN orders o ON o.user_id = t.user_id',
     expectSuccess: true,
     assert: (q) => {
       const derived = q.tables.find((t) => t.isDerived);

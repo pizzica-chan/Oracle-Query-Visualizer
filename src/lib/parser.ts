@@ -23,6 +23,7 @@ import {
   type OptimizerHintInfo,
   type OuterJoinMarker,
   type RowLimitInfo,
+  type SetColumnSchema,
 } from './sql-preprocess';
 import {
   columnEntrySourceSpan,
@@ -757,22 +758,26 @@ export function formatJoinDisplayType(
   return join.type;
 }
 
-function fromEntryRegionEnd(entry: any): number {
-  return entry?.on?.loc?.end?.offset ?? entry?.loc?.end?.offset ?? 0;
+/**
+ * FROM の要素の終わり（ON があれば ON の終わり）。SQL パーサーは派生テーブル（FROM のサブクエリ）に位置を返さないので、
+ * その表の範囲（derivedTableSourceSpan で補ったもの。前処理後の SQL の座標）で補う
+ */
+function fromEntryRegionEnd(entry: any, table: TableRef | undefined): number {
+  return entry?.on?.loc?.end?.offset ?? entry?.loc?.end?.offset ?? table?.sourceSpan?.end ?? 0;
 }
 
-function fromEntryTableStart(entry: any): number | null {
-  const offset = entry?.loc?.start?.offset;
+function fromEntryTableStart(entry: any, table: TableRef): number | null {
+  const offset = entry?.loc?.start?.offset ?? table.sourceSpan?.start;
   return typeof offset === 'number' ? offset : null;
 }
 
 /** 同一 FROM 内で、このテーブルを導入する最初の JOIN が NATURAL 由来か */
-function isNaturalJoinEntry(entry: any, prevEntry: any | null): boolean {
+function isNaturalJoinEntry(entry: any, table: TableRef, prevEntry: any | null, prevTable: TableRef | undefined): boolean {
   if (naturalJoinStarts.length === 0 || !processedSql) return false;
-  const tableStart = fromEntryTableStart(entry);
+  const tableStart = fromEntryTableStart(entry, table);
   if (tableStart == null) return false;
 
-  const regionStart = prevEntry ? fromEntryRegionEnd(prevEntry) : 0;
+  const regionStart = prevEntry ? fromEntryRegionEnd(prevEntry, prevTable) : 0;
   if (tableStart <= regionStart) return false;
 
   const slice = processedSql.slice(regionStart, tableStart);
@@ -1506,7 +1511,7 @@ function parseFromClause(from: any[]): FromClauseResult {
     const joinType = normalizeJoinType(entry.join);
     const prevTable = tables[index - 1]!;
     const prevEntry = from[index - 1];
-    const isNatural = isNaturalJoinEntry(entry, prevEntry);
+    const isNatural = isNaturalJoinEntry(entry, tableRef, prevEntry, prevTable);
     let { condition, parts, conditionRoot } = parseJoinConditionFromEntry(entry, prevTable, tableRef);
 
     // NATURAL JOIN は同じ名前の列で結ぶので、ON も USING も書けない（構文図 outer_join_clause・inner_cross_join_clause）
@@ -2018,6 +2023,23 @@ function parseSetClauses(set: any[]): SetClause[] {
   });
 }
 
+/**
+ * 前処理が SET の左辺から取り除いたスキーマ名（`SET s.o.v = 1` の s）を、表と列の名前が同じ SET の項目に戻す。
+ * 引用符なしの名前は Oracle が大文字にして扱うので、大文字にして比べる
+ */
+function attachSetColumnSchemas(query: ParsedQuery, schemas: readonly SetColumnSchema[]): ParsedQuery {
+  if (!schemas.length || !query.setClauses) return query;
+  const sameName = (a: string, b: string) => a.toUpperCase() === b.toUpperCase();
+  return {
+    ...query,
+    setClauses: query.setClauses.map((set) => {
+      const found = schemas.find((entry) => set.table && sameName(entry.table, set.table) && sameName(entry.column, set.column));
+      if (!found) return set;
+      return { ...set, schema: found.schema, label: `${displayIdentifier(found.schema)}.${set.label}` };
+    }),
+  };
+}
+
 function parseUpdateAst(ast: any, rawSql: string): ParsedQuery {
   return collectEmbeddedSubqueries(() => parseUpdateAstCore(ast, rawSql));
 }
@@ -2516,7 +2538,7 @@ export function parseOracleQuery(sql: string): ParseResult {
     }
 
     if (first.type === 'update') {
-      const query = parseUpdateAst(first, sql);
+      const query = attachSetColumnSchemas(parseUpdateAst(first, sql), preprocessResult.setColumnSchemas);
       return oracleRestrictionResult(remap(query), sql);
     }
 

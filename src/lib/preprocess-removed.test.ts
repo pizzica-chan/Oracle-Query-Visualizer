@@ -22,6 +22,8 @@ function recordedSpans(pre: PreprocessResult): SourceSpan[] {
     ...pre.orderSiblingsSpans,
     // 結果の行を変えない括弧なので、作用説明には出さない
     ...pre.redundantSetOperationParens,
+    // SET の項目に戻し、作用説明にも schema.table.column と出す
+    ...pre.setColumnSchemas.map((s) => s.sourceSpan),
   ];
 }
 
@@ -46,6 +48,7 @@ const REMOVED_CLAUSE_SQL = [
   "SELECT * FROM emp AS OF TIMESTAMP SYSTIMESTAMP - INTERVAL '1' HOUR e",
   'SELECT * FROM scott.emp@remote_db e',
   'SELECT * FROM ((SELECT a FROM x UNION SELECT b FROM y)) d',
+  'UPDATE s.o SET s.o.v = 1',
 ];
 
 describe('前処理で取り除いたもの', () => {

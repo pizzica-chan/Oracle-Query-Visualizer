@@ -2,6 +2,7 @@ import {
   createTrailingTriviaTrimmer,
   isLineCommentStart,
   isWordChar,
+  maskLiteralsAndComments,
   maskNonCode,
   readBalancedParenEnd,
   readBlockCommentEnd,
@@ -97,6 +98,14 @@ export interface TableModifierInfo {
   sourceSpan: SourceSpan;
 }
 
+/** UPDATE の SET の項目の左辺に書いたスキーマ名（引用符を外したもの）と、その項目の表と列。sourceSpan は取り除いた `s.` の元 SQL の範囲 */
+export interface SetColumnSchema {
+  schema: string;
+  table: string;
+  column: string;
+  sourceSpan: SourceSpan;
+}
+
 export interface PreprocessResult {
   sql: string;
   /** 取り除いた、表の後ろの指定。parser.ts が直前の表に持たせる */
@@ -108,6 +117,8 @@ export interface PreprocessResult {
    * 1 組を残して外しても結果の行は変わらないので、作用説明には出さない
    */
   redundantSetOperationParens: SourceSpan[];
+  /** 取り除いた、SET の項目の左辺のスキーマ名（`SET s.o.v = 1` の s）。parser.ts が SET の項目に戻す */
+  setColumnSchemas: SetColumnSchema[];
   naturalJoinStarts: number[];
   outerJoinMarkers: OuterJoinMarker[];
   hierarchicalClauses: HierarchicalClauseInfo[];
@@ -1417,10 +1428,111 @@ function rewriteQuotedIdentifiers(state: ProcessState): void {
   }
 }
 
+/** 識別子 1 つ（二重引用符で囲んだ名前か、引用符なしの名前） */
+const IDENTIFIER_SOURCE = '(?:"(?:[^"]|"")+"|[\\p{L}\\p{N}_$#]+)';
+/** SET の項目の左辺の `schema.table.column =`。schema と table と column を取り出す */
+const SET_SCHEMA_QUALIFIED_COLUMN_RE = new RegExp(
+  `\\s*(${IDENTIFIER_SOURCE})\\s*\\.\\s*(?=(${IDENTIFIER_SOURCE})\\s*\\.\\s*(${IDENTIFIER_SOURCE})\\s*=)`,
+  'uy',
+);
+/** 列の組（`SET (s.o.a, s.o.b) = (…)`）の中の `schema.table.column` */
+const SET_TUPLE_QUALIFIED_COLUMN_RE = new RegExp(
+  `\\s*(${IDENTIFIER_SOURCE})\\s*\\.\\s*(?=(${IDENTIFIER_SOURCE})\\s*\\.\\s*(${IDENTIFIER_SOURCE})\\s*[,)])`,
+  'uy',
+);
+/** SET の項目の並びを終える、深さ 0 の句の語 */
+const SET_LIST_END_RE = /^(?:WHERE|RETURNING|RETURN|LOG\s+ERRORS)\b/i;
+
+/** 引用符を外した名前。引用符なしの名前は Oracle が大文字にして扱うので、比べるときは大文字にする */
+function unquoteIdentifier(text: string): string {
+  return text.startsWith('"') ? text.slice(1, -1).replace(/""/g, '"') : text;
+}
+
+/**
+ * UPDATE の SET の項目の左辺に書いたスキーマ名（`SET s.o.v = 1` の `s.`）を空白にし、記録する。
+ * Oracle では列を schema.table.column と書けるが、SQL パーサーは SET の左辺のこの形を読めず、構文エラーにする。
+ * parser.ts が、表と列の名前が同じ SET の項目にスキーマ名を戻す（Oracle の UPDATE は表を 1 つだけ書くので、
+ * 表と列の名前で項目が決まる。前処理が SET (a, b) = (…) を項目に展開しても、ずれない）。
+ * 空白にするだけなので、文字の位置は変わらない
+ */
+function stripSetColumnSchemas(state: ProcessState): SetColumnSchema[] {
+  const masked = maskLiteralsAndComments(state.sql);
+  if (!/^\s*UPDATE\b/i.test(masked)) return [];
+  // 深さ 0 の最初の SET を探す（SET の右辺のサブクエリの中の語と、引用符で囲んだ名前（"set"）の中の語は数えない）
+  let depth = 0;
+  let setEnd = -1;
+  for (let i = 0; i < masked.length; i += 1) {
+    const ch = masked[i]!;
+    if (ch === '"') {
+      const close = masked.indexOf('"', i + 1);
+      if (close < 0) break;
+      i = close;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth -= 1;
+    else if (depth === 0 && !isWordChar(masked[i - 1]) && isWordChar(ch)) {
+      const word = /^[\p{L}\p{N}_$#]+/u.exec(masked.slice(i))?.[0] ?? ch;
+      if (/^SET$/i.test(word)) {
+        setEnd = i + 3;
+        break;
+      }
+      i += word.length - 1;
+    }
+  }
+  if (setEnd < 0) return [];
+
+  const schemas: SetColumnSchema[] = [];
+  const stripAt = (re: RegExp, at: number): boolean => {
+    re.lastIndex = at;
+    const qualified = re.exec(masked);
+    if (!qualified) return false;
+    const schemaStart = qualified.index + qualified[0].length - qualified[0].trimStart().length;
+    const end = qualified.index + qualified[0].length;
+    schemas.push({
+      schema: unquoteIdentifier(qualified[1]!),
+      table: unquoteIdentifier(qualified[2]!),
+      column: unquoteIdentifier(qualified[3]!),
+      sourceSpan: originalSpanForProcessedRange(state, schemaStart, end),
+    });
+    blankOut(state, schemaStart, end);
+    return true;
+  };
+  for (let pos = setEnd; pos < masked.length; ) {
+    if (!stripAt(SET_SCHEMA_QUALIFIED_COLUMN_RE, pos)) {
+      // 列の組への代入（SET (s.o.a, s.o.b) = (SELECT …)）は、組の中の項目ごとに取り除く
+      const open = pos + (/^\s*/.exec(masked.slice(pos))?.[0].length ?? 0);
+      const close = masked[open] === '(' ? readBalancedParenEnd(masked, open) : null;
+      if (close != null) {
+        for (let item = open + 1; item < close; ) {
+          stripAt(SET_TUPLE_QUALIFIED_COLUMN_RE, item);
+          const comma = masked.indexOf(',', item);
+          if (comma < 0 || comma >= close) break;
+          item = comma + 1;
+        }
+      }
+    }
+    // 次の項目へ（深さ 0 のカンマ）。深さ 0 の WHERE・RETURNING・LOG ERRORS で SET の並びが終わる
+    let next = -1;
+    for (let i = pos, d = 0; i < masked.length; i += 1) {
+      const ch = masked[i]!;
+      if (ch === '(') d += 1;
+      else if (ch === ')') d -= 1;
+      else if (d === 0 && ch === ',') {
+        next = i + 1;
+        break;
+      } else if (d === 0 && !isWordChar(masked[i - 1]) && SET_LIST_END_RE.test(masked.slice(i, i + 30))) break;
+    }
+    if (next < 0) break;
+    pos = next;
+  }
+  return schemas;
+}
+
 const SET_OPERATOR_RE = /\b(?:UNION|INTERSECT|MINUS|EXCEPT)\b/i;
 /** この語の後ろの括弧は、関数の呼び出しの括弧ではない */
 const NON_CALL_WORD_BEFORE_PAREN_RE =
-  /^(?:AS|FROM|JOIN|UNION|INTERSECT|MINUS|EXCEPT|ALL|DISTINCT|IN|EXISTS|ANY|SOME|SELECT|WHERE|ON|AND|OR|NOT|SET|HAVING|WHEN|THEN|ELSE)$/i;
+  /^(?:AS|FROM|JOIN|LATERAL|APPLY|UNION|INTERSECT|MINUS|EXCEPT|ALL|DISTINCT|IN|EXISTS|ANY|SOME|SELECT|WHERE|ON|AND|OR|NOT|SET|HAVING|WHEN|THEN|ELSE)$/i;
 
 /** 括弧の中身から、括弧の中の括弧を空白にしたもの（最上位の語だけが残る） */
 function flattenNestedParens(inner: string): string {
@@ -1500,6 +1612,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
   rewriteAlternativeQuotes(state);
   // 行制限句を探すより前に外す。外したあとの FETCH は集合演算の最後の句として読める
   const redundantSetOperationParens = unwrapRedundantSetOperationParens(state);
+  const setColumnSchemas = stripSetColumnSchemas(state);
 
   const hints = collectOptimizerHints(state);
   state.anchors.push(...hints);
@@ -1563,6 +1676,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
     tableModifiers,
     orderSiblingsSpans,
     redundantSetOperationParens,
+    setColumnSchemas,
     processedToOriginal: state.processedToOriginal,
     blankedSpans: state.blankedSpans,
     renamedFunctions,

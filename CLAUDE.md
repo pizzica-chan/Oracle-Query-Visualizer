@@ -21,6 +21,7 @@ npm test                     # ユニットテスト一式（vitest）
 npm run build                # tsc -b && vite build（オフライン配布向け）
 npm run test:dist            # ビルド + オフライン監査 + JOIN 図描画テスト
 npm run check:browser        # ビルド + ヘッドレス Chrome で dist/ を操作（Tab・IME・クリップボード・hashchange など happy-dom で見られない動き）
+npm run check:oracle         # Docker の Oracle Database 23ai Free で、テストで「Oracle で書ける」とした SQL を実行する（Docker が必要）
 npm run ensure-dist          # push 前: 再ビルド + 検証 + dist 同期チェック
 ```
 
@@ -65,7 +66,7 @@ node-sql-parser に **Oracle 専用ビルドは無い**。全方言を実測し�
 
 これまでの不具合の多くは、次のどれかを確かめずに直したことから出ている。直したら、報告する前に 1 つずつ確かめる。
 
-1. **Oracle で書ける SQL か**。構文図（文章版は `img_text/<名前>.html`）だけでなく、その構文の説明にある制限（Restrictions）の節も読む。書けない形はエラーにする（`JOIN … ON` と同じ SELECT の `(+)` や、両側に付けた `(+)` を受け付けていた）。ケース集に `expectSuccess: true` で足す SQL も、Oracle で動くかを確かめる。
+1. **Oracle で書ける SQL か**。構文図（文章版は `img_text/<名前>.html`）だけでなく、その構文の説明にある制限（Restrictions）の節も読む。書けない形はエラーにする（`JOIN … ON` と同じ SELECT の `(+)` や、両側に付けた `(+)` を受け付けていた）。ケース集に `expectSuccess: true` で足す SQL も、Oracle で動くかを確かめる。`npm run check:oracle` が、ケース集の成功する SQL と、下の部品の組み合わせの全件を、本物の Oracle Database 23ai Free で実行する。
 2. **前処理で取り除いたものを、作用説明から消していないか**。取り除く句は、記録して作用説明に出す。出さずにおくのは、結果の行も SQL の作用も変えないものだけにして、理由をコメントに書く。`preprocess-removed.test.ts` が、空白にした範囲がすべて記録されていることを確かめている（`SAMPLE`・`PARTITION`・`AS OF` と、`ORDER SIBLINGS BY` の SIBLINGS を黙って取り除き、表の全部の行を読む、結果全体を並べ替える、と説明していた）。
 3. **SQL を渡して確かめたか**。作用説明のテストは、`ParsedQuery` を手で組み立てずに、`parseOracleQuery` に SQL を渡して書く。説明の文を用意しても、パーサーがその SQL を読めず、文まで届かないことがある。
 4. **同じ仕組みの、別の形でも試したか**。1 つの形で直したら、次の形も試す。
@@ -73,6 +74,8 @@ node-sql-parser に **Oracle 専用ビルドは無い**。全方言を実測し�
    - 結合: INNER・LEFT・RIGHT・FULL・CROSS・NATURAL・カンマ結合・`(+)`（FULL JOIN だけ「レコード必須」の分け方を誤っていた）
    - 位置: SQL の途中と最後、サブクエリとインラインビューの中、UNION のブランチ（SQL の最後の `(+)` だけが範囲から抜けていた）
    - 文: SELECT・UPDATE・DELETE
+
+   これらの組み合わせは `src/lib/fixtures/sql-combinations.ts` が作り、`sql-combinations.test.ts`（読めるか、表が解析結果に残るか、結合の種類）と `sql-combinations-display.test.tsx`（表の名前が画面に出るか）が全件を確かめる。新しい位置や形に対応したら、部品をここに足す（派生テーブルとの NATURAL JOIN と `SET s.o.v = 1` が構文エラーになり、式の中のサブクエリの JOIN 先の表が画面に出ていなかったのを、足した直後に見つけた）。
 5. **エラー文が、正しい SQL を直すように案内していないか**。Oracle で書けるのに読めない構文は、parser.ts の `UNSUPPORTED_SYNTAX` に足して、未対応と書く（`LISTAGG … ON OVERFLOW` に「余分な「,」を消してください」と出ていた）。
 6. **MySQL 版も確かめたか**（下の「MySQL 版と同じ作りのファイルが多い」）。説明の文を持ってくるときは、その方言の公式のリファレンスで意味を確かめる（`FOR UPDATE OF` の後ろに書くのは、Oracle では列、MySQL では表）。
 7. **足したテストが、直す前のコードで失敗するか**（下の「テストや `npm run check:browser` の確認項目を足したら」）。

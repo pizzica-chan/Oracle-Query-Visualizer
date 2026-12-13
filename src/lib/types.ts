@@ -137,6 +137,8 @@ export interface SelectColumn {
 export interface SetClause {
   column: string;
   table?: string;
+  /** 左辺に schema.table.column と書いたときの schema */
+  schema?: string;
   value: string;
   label: string;
 }
