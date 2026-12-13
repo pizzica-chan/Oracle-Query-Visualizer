@@ -984,6 +984,26 @@ FROM employees e START WITH e.manager_no IS NULL CONNECT BY PRIOR e.emp_no = e.m
     errorContains: 'WHERE CURRENT OF',
   },
   {
+    name: 'Oracle: UPDATE の LOG ERRORS 句は、未対応の書き方としてエラーにする',
+    category: 'error',
+    sql: 'UPDATE emp SET sal = 0 WHERE id = 1 LOG ERRORS',
+    expectSuccess: false,
+    errorContains: 'LOG ERRORS 句（エラーになった行を表に記録する書き方）は未対応です',
+  },
+  {
+    name: 'Oracle: DELETE の LOG ERRORS INTO … REJECT LIMIT は、未対応の書き方としてエラーにする',
+    category: 'error',
+    sql: "DELETE FROM emp LOG ERRORS INTO err$_emp ('x') REJECT LIMIT UNLIMITED",
+    expectSuccess: false,
+    errorContains: 'LOG ERRORS 句',
+  },
+  {
+    name: 'Oracle: log という列に errors という別名を付けた SELECT は、LOG ERRORS 句と見なさない',
+    category: 'oracle',
+    sql: 'SELECT log errors FROM emp',
+    expectSuccess: true,
+  },
+  {
     name: 'Oracle: (+) の結合とは別に、OR の条件を括弧で囲んだ WHERE は読む',
     category: 'oracle',
     sql: "SELECT a.id FROM tab_a a, tab_b b WHERE a.id = b.a_id(+) AND (b.kind = 'X' OR b.kind IS NULL)",

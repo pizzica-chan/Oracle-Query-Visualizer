@@ -2160,6 +2160,12 @@ const UNSUPPORTED_SYNTAX: Array<{ pattern: RegExp; message: string }> = [
     message: 'ウィンドウ枠の境界に INTERVAL を書く形（RANGE INTERVAL … PRECEDING）は未対応です',
   },
   { pattern: /\bRETURNING\b[^;]*\bINTO\b/i, message: 'RETURNING … INTO 句は未対応です' },
+  // error_logging_clause（LOG ERRORS [INTO 表] [(式)] [REJECT LIMIT …]）。Oracle Database 23ai の SQL 言語リファレンスの UPDATE・DELETE。
+  // log という列に errors という別名を付けた SELECT（SELECT log errors FROM …）と区別するため、後ろに続く語まで見る
+  {
+    pattern: /\bLOG\s+ERRORS\s*(?:INTO\b|\(|REJECT\b|;|$)/i,
+    message: 'LOG ERRORS 句（エラーになった行を表に記録する書き方）は未対応です',
+  },
 ];
 
 /** 文の種類。SELECT / UPDATE / DELETE 以外は解析対象外として名前で返す */
