@@ -778,6 +778,12 @@ describe('表の参照の見つけ方（日本語の名前・引用符の要る�
     expect(analyzeEffectiveInnerJoins(parseSql('SELECT * FROM "x d.y" LEFT JOIN p d ON d.a = "x d.y".a WHERE "x d.y".k = 1'))).toEqual([]);
   });
 
+  it('パッケージ名付きの関数（p.f(1)）の名前を、同じ名前の別名の表の参照と読まない', () => {
+    // Oracle Database 23 Free で、LEFT JOIN の相手の別名と同じ名前のパッケージの関数を WHERE に書いても、
+    // 結合できなかった行が残ることを確かめた
+    expect(analyzeEffectiveInnerJoins(parseSql('SELECT * FROM o LEFT JOIN emp p ON p.a = o.a WHERE p.f(1) = 1'))).toEqual([]);
+  });
+
   it('引用符で囲んだ名前の中の語（"x or y"）を、NULL をはじかない演算子と読まない', () => {
     expect(analyzeEffectiveInnerJoins(parseSql('SELECT * FROM o LEFT JOIN p ON p.a = o.a WHERE p."x or y" = 1'))).toHaveLength(1);
   });

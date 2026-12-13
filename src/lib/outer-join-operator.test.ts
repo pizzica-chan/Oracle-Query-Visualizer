@@ -212,4 +212,12 @@ describe('JOIN 図での表示', () => {
     if (!result.success) return;
     expect(formatJoinDisplayType(result.query.joins[0]!)).toBe('CROSS JOIN');
   });
+
+  it('パッケージ名付きの関数（p.f(1)）は、同じ名前の別名の表との結合条件にしない', () => {
+    // Oracle Database 23 Free で、別名 zzp の表があっても zzp.f(1) がパッケージ zzp の関数を呼ぶことを確かめた
+    const result = parseOracleQuery('SELECT d.deptno FROM emp p, dept d WHERE p.f(1) = d.deptno');
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    expect(formatJoinDisplayType(result.query.joins[0]!)).toBe('CROSS JOIN');
+  });
 });

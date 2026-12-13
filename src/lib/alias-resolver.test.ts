@@ -229,6 +229,20 @@ describe('引用符の要る名前と日本語の別名の置き換え', () => {
     expect(resolveAliasesInText('s.d.x = d.y', new Map([['d', 'orders']]))).toBe('s.d.x = orders.y');
   });
 
+  it('パッケージ名付きの関数（p.f(1)）の名前は、別名と同じでも置き換えない', () => {
+    // Oracle Database 23 Free で、別名 zzp の表があっても zzp.f(1) がパッケージ zzp の関数を呼ぶことを確かめた
+    expect(resolvedColumns('SELECT p.f(p.id) FROM emp p')).toEqual(['p.F(emp.id)']);
+  });
+
+  it('WITHIN GROUP (…) と KEEP (…) の中の別名も置き換える', () => {
+    expect(resolvedColumns("SELECT LISTAGG(e.name, ',') WITHIN GROUP (ORDER BY e.name) AS v FROM emp e")).toEqual([
+      "LISTAGG(emp.name, ',') WITHIN GROUP (ORDER BY emp.name)",
+    ]);
+    expect(resolvedColumns('SELECT MAX(e.sal) KEEP (DENSE_RANK LAST ORDER BY e.hired) AS v FROM emp e')).toEqual([
+      'MAX(emp.sal) KEEP (DENSE_RANK LAST ORDER BY emp.hired)',
+    ]);
+  });
+
   it('名前の途中の別名（売上b. の b）は置き換えない', () => {
     expect(resolveAliasesInText('売上b.x = b.y', new Map([['b', 'orders']]))).toBe('売上b.x = orders.y');
   });
