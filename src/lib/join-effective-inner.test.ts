@@ -774,6 +774,14 @@ describe('表の参照の見つけ方（日本語の名前・引用符の要る�
     expect(analyses).toHaveLength(1);
   });
 
+  it('引用符で囲んだ名前の中の「別名.」（"x d.y" の d.）を、その別名の表の参照と読まない', () => {
+    expect(analyzeEffectiveInnerJoins(parseSql('SELECT * FROM "x d.y" LEFT JOIN p d ON d.a = "x d.y".a WHERE "x d.y".k = 1'))).toEqual([]);
+  });
+
+  it('引用符で囲んだ名前の中の語（"x or y"）を、NULL をはじかない演算子と読まない', () => {
+    expect(analyzeEffectiveInnerJoins(parseSql('SELECT * FROM o LEFT JOIN p ON p.a = o.a WHERE p."x or y" = 1'))).toHaveLength(1);
+  });
+
   it('引用符の要る別名の表も、WHERE の参照を見つける', () => {
     const analyses = analyzeEffectiveInnerJoins(
       parseSql('SELECT a.id FROM table_a a LEFT JOIN table_b "B B" ON "B B".a_id = a.id WHERE "B B".x = 1'),

@@ -5,7 +5,7 @@
  * （Oracle Database 23 SQL Language Reference「Database Object Names and Qualifiers」）。
  * 日本語の文字セットなら、カタカナや漢字も英数字に入る。ASCII だけで判定すると、`テーブル1` の 1 を数値の色にする
  */
-const WORD_CHAR = /[\w$#\u0080-￿]/;
+const WORD_CHAR = /[\w$#\u0080-\uFFFF]/;
 
 /** ch が引用符なしの識別子（またはキーワード）に使える文字か */
 export function isWordChar(ch: string | undefined): boolean {
@@ -28,15 +28,53 @@ export function displayIdentifier(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+/** 式の中の `name.` の形の参照。start と end は名前の範囲（引用符を含む）で、name は引用符を外した名前 */
+export interface QualifierReference {
+  name: string;
+  start: number;
+  end: number;
+}
+
 /**
- * 式の中で `name.` の形の参照を探す正規表現。引用符で囲んだ形（`"E E".`）も探す。
- * 前の文字は、名前に使える文字でないことだけを確かめる。`\b` は ASCII の文字しか語として扱わないので、
- * 日本語の名前（`売上.`）の前では境界にならない。schema 付きの参照（`sch.tab.`）を探せるよう、前の `.` は許す
+ * 式の中の `name.` の形の参照（列や表の修飾）を、前から順に返す。二重引用符で囲んだ形（`"E E".`）も返す。
+ * 文字列・コメントの中（`note = 'o.id'`）と、二重引用符で囲んだ名前の中（`"x o.y"` の `o.`）は参照ではないので返さない。
+ * 正規表現で `o\.` を探すと、名前の中の文字まで参照と読む。schema 付きの参照（`sch.tab.col`）は sch と tab の両方を返す。
+ * 名前と「.」の間の空白（`o . a`）は許す
  */
-export function qualifiedReferencePattern(name: string, flags: string): RegExp {
-  const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const quoted = `"${escape(name.replace(/"/g, '""'))}"`;
-  return new RegExp(`(?<![\\w$#\\u0080-\\uFFFF"])(?:${escape(name)}|${quoted})\\.`, flags);
+export function findQualifierReferences(text: string): QualifierReference[] {
+  const references: QualifierReference[] = [];
+  const dotFollows = (pos: number) => {
+    let i = pos;
+    while (i < text.length && /\s/.test(text[i]!)) i += 1;
+    return text[i] === '.';
+  };
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    const wordStart = isWordChar(ch) && !isWordChar(text[i - 1]);
+    const qQuoteEnd = wordStart ? readQQuoteEnd(text, i) : null;
+    if (isLineCommentStart(text, i)) i = readLineCommentEnd(text, i);
+    else if (ch === '/' && text[i + 1] === '*') i = readBlockCommentEnd(text, i);
+    else if (qQuoteEnd != null) i = qQuoteEnd;
+    else if (ch === "'") i = readStringLiteralEnd(text, i);
+    else if (ch === '"') {
+      const end = readQuotedIdentifierEnd(text, i);
+      if (dotFollows(end)) references.push({ name: text.slice(i + 1, end - 1).replace(/""/g, '"'), start: i, end });
+      i = end;
+    } else if (isWordChar(ch)) {
+      let end = i + 1;
+      while (end < text.length && isWordChar(text[end])) end += 1;
+      if (dotFollows(end)) references.push({ name: text.slice(i, end), start: i, end });
+      i = end;
+    } else i += 1;
+  }
+  return references;
+}
+
+/** 式が `name.` の形で name を参照するか（大文字小文字は区別しない）。調べ方は findQualifierReferences と同じ */
+export function referencesQualifier(text: string, name: string): boolean {
+  const lowered = name.toLowerCase();
+  return findQualifierReferences(text).some((reference) => reference.name.toLowerCase() === lowered);
 }
 
 export interface CodeRegion {

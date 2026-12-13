@@ -2,6 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { buildCombinedSqlCases, NAMINGS } from './fixtures/sql-combinations';
 import { SQL_TEST_CASES } from './fixtures/sql-cases';
+import { SYNTAX_SAMPLES } from './fixtures/syntax-samples';
+import { parseOracleQuery } from './parser';
 
 /**
  * テストで「Oracle で書ける」とした SQL を、本物の Oracle Database 23ai Free に通して確かめる。
@@ -89,19 +91,45 @@ function runStatements(setup: string[], statements: Statement[]): { name: string
   return failures;
 }
 
-/** 構文の誤りを表す Oracle のエラー番号（表や列が無いだけのエラーは除く） */
+/**
+ * 書き方の誤りを表す Oracle のエラー番号（表や列が無いだけのエラーは除く）。構文の誤りのほかに、表や列があっても必ず誤りになる
+ * もの（ORA-00934 WHERE の集約関数、ORA-30483 WHERE の分析関数）を含める
+ */
 const SYNTAX_ERROR_CODES = new Set([
   'ORA-00900', 'ORA-00905', 'ORA-00906', 'ORA-00907', 'ORA-00908', 'ORA-00909', 'ORA-00911', 'ORA-00917', 'ORA-00920',
   'ORA-00921', 'ORA-00923', 'ORA-00924', 'ORA-00925', 'ORA-00926', 'ORA-00927', 'ORA-00928', 'ORA-00933', 'ORA-00936',
-  'ORA-03048', 'ORA-03049', 'ORA-03050', 'ORA-01747',
+  'ORA-00971', 'ORA-02000', 'ORA-03046', 'ORA-03047', 'ORA-03048', 'ORA-03049', 'ORA-03050', 'ORA-01747',
+  'ORA-00934', 'ORA-30483',
 ]);
+
+/**
+ * 逆向きの確認から外す SQL。Oracle は構文を受け付けるが、別の意味に読むので、このツールは MySQL の書き方として案内する
+ */
+const READ_DIFFERENTLY_BY_ORACLE = new Map([
+  // Oracle は IGNORE を表の名前、emp を別名と読む（表 IGNORE が無いと ORA-00942）。MySQL の UPDATE IGNORE を書いたとみなす
+  ['UPDATE IGNORE emp SET sal = 0', 'IGNORE という名前の表の更新として読む'],
+]);
+
+/**
+ * このツールのエラー文のうち、SQL の書き方の誤りとして直し方を案内するもの（構文を解釈できない、括弧が閉じていない、
+ * 項目が抜けている、Oracle では書けない書き方、全角の文字）。未対応と書いたものは除く
+ */
+const SYNTAX_CLAIM_RE = /構文を解釈できません|閉じていません|ありません|書けません|全角/;
+const UNSUPPORTED_RE = /未対応|対応していません|のみ対応/;
+
+/** Oracle が構文の誤りとして拒んだか（SQL*Plus が Oracle に渡せなかったものを含む） */
+function isSyntaxRejection(error: string): boolean {
+  const code = error.split(':')[0]!;
+  return SYNTAX_ERROR_CODES.has(code) || code.startsWith('SP2-');
+}
 
 describe.skipIf(!enabled)('本物の Oracle Database 23ai Free で確かめる', () => {
   it('SQL の部品の組み合わせは、どれもエラーなく実行できる', () => {
     ensureOracle();
+    // 名前の書き方ごとの、SQL に書いた表の名前（スキーマ名付きの s.t1 は、接続したユーザー s のスキーマの t1）
     const tables = ['t1', 't2', 't3', 'o', 'p'];
-    const setup = [...tables, ...tables.map((t) => `売上_${t}`)].flatMap((name) => [
-      `BEGIN EXECUTE IMMEDIATE 'DROP TABLE ${name}'; EXCEPTION WHEN OTHERS THEN NULL; END;`,
+    const setup = [...new Set(NAMINGS.flatMap((naming) => tables.map((table) => naming.rename(table))))].flatMap((name) => [
+      `BEGIN EXECUTE IMMEDIATE 'DROP TABLE ${name.replace(/'/g, "''")}'; EXCEPTION WHEN OTHERS THEN NULL; END;`,
       '/',
       `CREATE TABLE ${name} (a NUMBER, b NUMBER, c NUMBER, k NUMBER, v NUMBER, id NUMBER)`,
       '/',
@@ -111,13 +139,37 @@ describe.skipIf(!enabled)('本物の Oracle Database 23ai Free で確かめる',
     expect(failures.map((f) => `${f.name}\n    ${f.sql}\n    → ${f.error}`)).toEqual([]);
   }, 1_800_000);
 
-  it('ケース集で成功するとした SQL は、Oracle で構文の誤りにならない', () => {
+  it('ケース集で成功するとした SQL と、構文の見本は、Oracle で構文の誤りにならない', () => {
     ensureOracle();
-    const statements = SQL_TEST_CASES.filter((c) => c.expectSuccess).map(({ name, sql }) => ({ name, sql }));
-    const failures = runStatements([], statements).filter((f) => {
-      const code = f.error.split(':')[0]!;
-      return SYNTAX_ERROR_CODES.has(code) || code.startsWith('SP2-');
-    });
+    const statements = [
+      ...SQL_TEST_CASES.filter((c) => c.expectSuccess).map(({ name, sql }) => ({ name, sql })),
+      ...SYNTAX_SAMPLES.map(({ name, sql }) => ({ name: `見本: ${name}`, sql })),
+    ];
+    const failures = runStatements([], statements).filter((f) => isSyntaxRejection(f.error));
     expect(failures.map((f) => `${f.name}\n    ${f.sql}\n    → ${f.error}`)).toEqual([]);
+  }, 1_800_000);
+
+  // 逆向きの確認。このツールが「構文を解釈できません」のように SQL の誤りとして案内した SQL を、Oracle が構文の誤りにしないなら、
+  // 正しい SQL を直すように案内している（読めないなら「未対応」と書く。LOG ERRORS で起きていた）。
+  // Oracle のエラーが表や列が無いことだけなら、構文は受け付けている
+  it('このツールが構文の誤りとして案内した SQL は、Oracle でも構文の誤りになる', () => {
+    ensureOracle();
+    const corpus = [...SQL_TEST_CASES, ...SYNTAX_SAMPLES.map(({ name, sql }) => ({ name: `見本: ${name}`, sql }))];
+    const claimed = corpus.flatMap(({ name, sql }, index) => {
+      if (READ_DIFFERENTLY_BY_ORACLE.has(sql)) return [];
+      const result = parseOracleQuery(sql);
+      if (result.success || !SYNTAX_CLAIM_RE.test(result.error.message) || UNSUPPORTED_RE.test(result.error.message)) return [];
+      // 閉じていない文字列やコメントは、Oracle でも誤り。SQL*Plus に渡すと、後ろの文まで文字列の中身として読む
+      if (/で始まる.*が閉じていません/.test(result.error.message)) return [];
+      return [{ name: `${index}: ${name}`, sql, message: result.error.message }];
+    });
+    const errors = new Map(runStatements([], claimed).map((f) => [f.name, f.error]));
+    const accepted = claimed.filter((statement) => {
+      const error = errors.get(statement.name);
+      return error === undefined || !isSyntaxRejection(error);
+    });
+    expect(
+      accepted.map((s) => `${s.name}\n    ${s.sql}\n    → このツール: ${s.message}\n    → Oracle: ${errors.get(s.name) ?? 'エラーなし'}`),
+    ).toEqual([]);
   }, 1_800_000);
 });

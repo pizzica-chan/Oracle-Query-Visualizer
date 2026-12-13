@@ -66,7 +66,7 @@ node-sql-parser に **Oracle 専用ビルドは無い**。全方言を実測し�
 
 これまでの不具合の多くは、次のどれかを確かめずに直したことから出ている。直したら、報告する前に 1 つずつ確かめる。
 
-1. **Oracle で書ける SQL か**。構文図（文章版は `img_text/<名前>.html`）だけでなく、その構文の説明にある制限（Restrictions）の節も読む。書けない形はエラーにする（`JOIN … ON` と同じ SELECT の `(+)` や、両側に付けた `(+)` を受け付けていた）。ケース集に `expectSuccess: true` で足す SQL も、Oracle で動くかを確かめる。`npm run check:oracle` が、ケース集の成功する SQL と、下の部品の組み合わせの全件を、本物の Oracle Database 23ai Free で実行する。
+1. **Oracle で書ける SQL か**。構文図（文章版は `img_text/<名前>.html`）だけでなく、その構文の説明にある制限（Restrictions）の節も読む。書けない形はエラーにする（`JOIN … ON` と同じ SELECT の `(+)` や、両側に付けた `(+)` を受け付けていた）。ケース集に `expectSuccess: true` で足す SQL も、Oracle で動くかを確かめる。`npm run check:oracle` が、ケース集の成功する SQL と、構文の見本と、下の部品の組み合わせの全件を、本物の Oracle Database 23ai Free で実行する。
 2. **前処理で取り除いたものを、作用説明から消していないか**。取り除く句は、記録して作用説明に出す。出さずにおくのは、結果の行も SQL の作用も変えないものだけにして、理由をコメントに書く。`preprocess-removed.test.ts` が、空白にした範囲がすべて記録されていることを確かめている（`SAMPLE`・`PARTITION`・`AS OF` と、`ORDER SIBLINGS BY` の SIBLINGS を黙って取り除き、表の全部の行を読む、結果全体を並べ替える、と説明していた）。
 3. **SQL を渡して確かめたか**。作用説明のテストは、`ParsedQuery` を手で組み立てずに、`parseOracleQuery` に SQL を渡して書く。説明の文を用意しても、パーサーがその SQL を読めず、文まで届かないことがある。
 4. **同じ仕組みの、別の形でも試したか**。1 つの形で直したら、次の形も試す。
@@ -76,7 +76,7 @@ node-sql-parser に **Oracle 専用ビルドは無い**。全方言を実測し�
    - 文: SELECT・UPDATE・DELETE
 
    これらの組み合わせは `src/lib/fixtures/sql-combinations.ts` が作り、`sql-combinations.test.ts`（読めるか、表が解析結果に残るか、結合の種類）と `sql-combinations-display.test.tsx`（表の名前が画面に出るか）が全件を確かめる。新しい位置や形に対応したら、部品をここに足す（派生テーブルとの NATURAL JOIN と `SET s.o.v = 1` が構文エラーになり、式の中のサブクエリの JOIN 先の表が画面に出ていなかったのを、足した直後に見つけた）。
-5. **エラー文が、正しい SQL を直すように案内していないか**。Oracle で書けるのに読めない構文は、parser.ts の `UNSUPPORTED_SYNTAX` に足して、未対応と書く（`LISTAGG … ON OVERFLOW` に「余分な「,」を消してください」と出ていた）。
+5. **エラー文が、正しい SQL を直すように案内していないか**。Oracle で書けるのに読めない構文は、parser.ts の `UNSUPPORTED_SYNTAX` に足して、未対応と書く（`LISTAGG … ON OVERFLOW` に「余分な「,」を消してください」と出ていた）。`src/lib/fixtures/syntax-samples.ts` に、Oracle で書ける構文の見本を集めている。`npm test` が、見本を読めないときに未対応と書くことを確かめ、`npm run check:oracle` が、見本が Oracle で書けることと、このツールが構文の誤りとした SQL を Oracle も誤りにすることを確かめる（`LOG ERRORS` に「構文を解釈できません」と出ていたのと、Oracle Database 23ai Free が受け付ける `UNION DISTINCT`・`<=>`・UPDATE の `ORDER BY` に「Oracle にありません」と出ていたのを、これで見つけた）。新しい書き方に気づいたら、見本に足す。
 6. **MySQL 版も確かめたか**（下の「MySQL 版と同じ作りのファイルが多い」）。説明の文を持ってくるときは、その方言の公式のリファレンスで意味を確かめる（`FOR UPDATE OF` の後ろに書くのは、Oracle では列、MySQL では表）。
 7. **足したテストが、直す前のコードで失敗するか**（下の「テストや `npm run check:browser` の確認項目を足したら」）。
 
@@ -126,7 +126,7 @@ node-sql-parser に **Oracle 専用ビルドは無い**。全方言を実測し�
 
 - **新しい SQL 構文への対応は `src/lib/fixtures/sql-cases.ts`（Oracle 固有は `oracle-cases.ts`）にケースを足す**。複数のテストファイルがこのフィクスチャを横断で回すので、1 箇所足せば解析の不変条件・正規化・オフライン監査すべてに乗る。
 
-- **式の表示用の文字列（`exprToString` の結果）を、あとから読み直して表を探す処理がある**。読み直しているのは、別名の置き換え（`alias-resolver.ts`）、実質 INNER JOIN の判定（`join-effective-inner.ts`）、結合条件が参照する表（`join-condition.ts`）、カンマ結合の表の特定（parser.ts の `tableIndexOfExpression`）、作用説明の色分け（`effect-text-highlight.ts`）。名前の引用符や schema の付け方など、式の書き方を変えたら、これらをすべて確かめる（`\.` を含む正規表現で検索すると洗い出せる）。表の参照を正規表現で探すときは `\b` を使わず、`qualifiedReferencePattern()`（sql-lex.ts）を使う。`\b` は ASCII の文字しか語として扱わないので、日本語の名前（`売上.`）の前で境界にならない。
+- **式の表示用の文字列（`exprToString` の結果）を、あとから読み直して表を探す処理がある**。読み直しているのは、別名の置き換え（`alias-resolver.ts`）、実質 INNER JOIN の判定（`join-effective-inner.ts`）、結合条件が参照する表（`join-condition.ts`）、カンマ結合の表の特定（parser.ts の `tableIndexOfExpression`）、作用説明の色分け（`effect-text-highlight.ts`）。名前の引用符や schema の付け方など、式の書き方を変えたら、これらをすべて確かめる（`\.` を含む正規表現で検索すると洗い出せる）。表の参照（`名前.`）は正規表現で探さず、`findQualifierReferences()`（sql-lex.ts）で探す。正規表現で `o\.` を探すと、二重引用符の名前の中（`"x o.y"`）まで参照と読む（別名の置き換え・実質 INNER JOIN の判定・結合条件が参照する表で起きていた）。`\b` は ASCII の文字しか語として扱わないので、日本語の名前（`売上.`）の前で境界にならない。
 
 - **SQL パーサーは、文字列・数値・NULL・CASE 式・CAST・DUAL・FROM 句のサブクエリに位置（`loc`）を返さない**。列の範囲は `fillMissingColumnSpans`、インラインビューは `derivedTableSourceSpan`、DUAL は `fillDualSpan` で補い、CAST の元の型名は、位置で探せないときに書き換えたあとの型名で探している（いずれも parser.ts）。範囲や位置に頼る処理を足すときは、これらの形でもテストする。
 

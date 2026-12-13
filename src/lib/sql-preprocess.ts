@@ -1231,7 +1231,7 @@ function quoteIdentifiersWithSpecialChars(state: ProcessState): void {
  * 構文エラーになる。`DISTINCT(a)` の形なら読めるので、DISTINCT の後ろの引数を括弧で囲む（表示は parser.ts で元の形に戻す）
  */
 const AGGREGATE_DISTINCT_RE =
-  /(?<![\w$#.`\u0080-￿])(?:SUM|AVG|MIN|MAX|STDDEV|STDDEV_POP|STDDEV_SAMP|VARIANCE|VAR_POP|VAR_SAMP|MEDIAN)\s*\(\s*DISTINCT\b/giu;
+  /(?<![\w$#.`\u0080-\uFFFF])(?:SUM|AVG|MIN|MAX|STDDEV|STDDEV_POP|STDDEV_SAMP|VARIANCE|VAR_POP|VAR_SAMP|MEDIAN)\s*\(\s*DISTINCT\b/giu;
 
 /**
  * 集約関数の UNIQUE。Oracle では DISTINCT と同じ意味（Oracle Database 23 SQL Language Reference
@@ -1239,7 +1239,7 @@ const AGGREGATE_DISTINCT_RE =
  * DISTINCT に書き換える（表示も DISTINCT になる）
  */
 const AGGREGATE_UNIQUE_RE =
-  /(?<![\w$#.`\u0080-￿])(?:COUNT|SUM|AVG|MIN|MAX|STDDEV|STDDEV_POP|STDDEV_SAMP|VARIANCE|VAR_POP|VAR_SAMP|MEDIAN)\s*\(\s*(UNIQUE)\b/giu;
+  /(?<![\w$#.`\u0080-\uFFFF])(?:COUNT|SUM|AVG|MIN|MAX|STDDEV|STDDEV_POP|STDDEV_SAMP|VARIANCE|VAR_POP|VAR_SAMP|MEDIAN)\s*\(\s*(UNIQUE)\b/giu;
 
 function rewriteAggregateUnique(state: ProcessState): void {
   const masked = maskNonCode(state.sql);
@@ -1252,7 +1252,7 @@ function rewriteAggregateUnique(state: ProcessState): void {
  * 「Hierarchical Query Operators」）。パーサーは読めないので、`CONNECT_BY_ROOT(e.name)` の関数の形にして読ませ、
  * 表示は parser.ts で元の形に戻す。CONNECT BY 句の中の PRIOR は、句ごと取り除いてあるので対象にならない
  */
-const HIERARCHICAL_OPERATOR_RE = /(?<![\w$#.`"\u0080-￿])(?:CONNECT_BY_ROOT|PRIOR)(?=\s)/giu;
+const HIERARCHICAL_OPERATOR_RE = /(?<![\w$#.`"\u0080-\uFFFF])(?:CONNECT_BY_ROOT|PRIOR)(?=\s)/giu;
 /** 演算子の後ろの列（修飾付き、引用識別子を含む） */
 const OPERAND_COLUMN_RE = /^(?:"(?:[^"]|"")*"|[\p{L}_][\p{L}\p{N}_$#]*)(?:\s*\.\s*(?:"(?:[^"]|"")*"|[\p{L}_][\p{L}\p{N}_$#]*))*/u;
 
@@ -1295,7 +1295,7 @@ function parenthesizeAggregateDistinct(state: ProcessState): void {
  * 集約関数の VARIANCE。パーサーは集約関数の名前として予約しているのに読む規則を持たず、構文エラーになる。
  * SQL に現れない仮の名前に置き換えて普通の関数として読ませ、表示では parser.ts が元の名前に戻す
  */
-const RESERVED_AGGREGATE_NAME_RE = /(?<![\w$#.`\u0080-￿])VARIANCE(?=\s*\()/giu;
+const RESERVED_AGGREGATE_NAME_RE = /(?<![\w$#.`\u0080-\uFFFF])VARIANCE(?=\s*\()/giu;
 
 function renameReservedAggregates(state: ProcessState): Map<string, string> {
   const renamed = new Map<string, string>();

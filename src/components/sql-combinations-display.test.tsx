@@ -72,11 +72,12 @@ function renderTabTexts(sql: string, resolveAliases: boolean): { structure: stri
 /**
  * text の中に、name が名前として出ているか。前後が英数字・_・$ なら数えない
  * （includes で探すと、1 文字の表の名前 o が、ほかの語の中の o に一致して、確かめたことにならない）。
- * 日本語の文字は前後にあってよい（画面の文は「oを起点に」のように、名前に日本語を続けて書く）
+ * 日本語の文字は前後にあってよい（画面の文は「oを起点に」のように、名前に日本語を続けて書く）。
+ * 大文字と小文字は区別しない（解析結果の表の名前は小文字で比べるが、引用符で囲んだ名前は書いたとおりの大文字で出る）
  */
 function appearsAsName(text: string, name: string): boolean {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`).test(text);
+  return new RegExp(`(?<![A-Za-z0-9_$])${escaped}(?![A-Za-z0-9_$])`, 'i').test(text);
 }
 
 describe('SQL の部品の組み合わせを画面に出したとき', () => {
@@ -84,6 +85,7 @@ describe('SQL の部品の組み合わせを画面に出したとき', () => {
   it.each([
     { naming: NAMINGS[0]!, resolveAliases: false },
     { naming: NAMINGS[3]!, resolveAliases: true },
+    { naming: NAMINGS[4]!, resolveAliases: true },
   ])(
     'SQL に書いた表の名前が、SQL構造・作用説明・サブクエリのどこかに出る（$naming.name、別名を実テーブル名で表示: $resolveAliases）',
     ({ naming, resolveAliases }) => {

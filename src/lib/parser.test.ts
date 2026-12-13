@@ -8,6 +8,7 @@ import {
 } from './parser';
 import { assertParseInvariants } from './fixtures/parse-invariants';
 import { SQL_TEST_CASES, collectConditionTypes, tableNames } from './fixtures/sql-cases';
+import { SYNTAX_SAMPLES } from './fixtures/syntax-samples';
 import type { ConditionNode } from './types';
 import { collectAllNestedQueries } from './query-utils';
 
@@ -366,5 +367,15 @@ describe('UPDATE の SET の左辺に、スキーマ名付きの列（schema.tab
     expect(setClausesOf(`UPDATE "My S"."売上" SET "My S"."売上".v = 'a.b.c = 1'`).map((set) => set.label)).toEqual([
       `"My S".売上.v = 'a.b.c = 1'`,
     ]);
+  });
+});
+
+describe('Oracle で書ける構文の見本（fixtures/syntax-samples.ts）', () => {
+  // 見本はどれも Oracle で書ける（npm run check:oracle が本物の Oracle で確かめる）。読めないなら、
+  // 「構文を解釈できません」のように SQL を直すよう案内せず、対応していないと書く
+  it.each(SYNTAX_SAMPLES.map((sample) => [sample.name, sample.sql] as const))('%s', (_name, sql) => {
+    const result = parseOracleQuery(sql);
+    if (!result.success) expect(result.error.message).toMatch(/未対応|対応していません|のみ対応/);
+    else assertParseInvariants(result.query, sql);
   });
 });

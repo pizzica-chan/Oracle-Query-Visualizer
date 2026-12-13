@@ -2258,8 +2258,14 @@ function oracleOnlyAstError(ast: any, sql: string, processedToInput: number[]): 
           : `「LIMIT」は Oracle の ${kind} にありません。対象の行は WHERE で絞ってください`,
       );
     }
+    // DELETE の ORDER BY は、Oracle Database 23ai Free も構文の誤り（ORA-03048）にする。UPDATE の ORDER BY は、23ai Free が
+    // 受け付け、列の名前も確かめる（実行して確かめた）。UPDATE には書けないと案内せず、対応していないと書く
     if (kind !== 'SELECT' && statement.orderby?.length) {
-      return errorAtKeywordBefore(statement.orderby[0]?.expr?.loc, /\bORDER\s+BY\s*$/i, `「ORDER BY」は Oracle の ${kind} にありません`);
+      return errorAtKeywordBefore(
+        statement.orderby[0]?.expr?.loc,
+        /\bORDER\s+BY\s*$/i,
+        kind === 'UPDATE' ? '「ORDER BY」を書いた UPDATE には対応していません' : `「ORDER BY」は Oracle の ${kind} にありません`,
+      );
     }
     if (kind === 'UPDATE') {
       const joined = toArray<any>(statement.table).find((entry) => entry?.join);
@@ -2304,18 +2310,25 @@ const CLAUSE_WORD_AFTER = String.raw`(?!\s+(?:FROM|WHERE|GROUP|ORDER|HAVING|UNIO
 /**
  * MySQL の書き方で、Oracle には無いもの。SQL パーサー（MySQL ビルド）は読めるので、受け付けると Oracle では動かない SQL を
  * 説明する（LOCK IN SHARE MODE や WITH ROLLUP は、作用説明から黙って落としていた）。読めずに原因の分からない構文エラーにするものもある。
- * いずれも Oracle Database 23 SQL Language Reference で確かめた。集合演算の後ろは [ALL] だけ（構文図 subquery）、論理演算は
+ * いずれも Oracle Database 23 SQL Language Reference で確かめた。論理演算は
  * NOT・AND・OR だけ（「Logical Conditions」）、INTERVAL の値は引用符で囲む（構文図 interval_day_to_second）、
- * GROUP BY に WITH ROLLUP は無い（構文図 group_by_clause・rollup_cube_clause）。group は位置を示す部分
+ * GROUP BY に WITH ROLLUP は無い（構文図 group_by_clause・rollup_cube_clause）。group は位置を示す部分。
+ * 集合演算の後ろの DISTINCT と <=> は、Oracle Database 23ai Free が受け付ける（実行して確かめた。<=> は 23ai からの、
+ * ベクトルのコサイン距離の演算子で、SQL Language Reference の「Shorthand Operators for Distances」にある）。
+ * Oracle に無いとは書かず、対応していないと書く
  */
 const MYSQL_ONLY_SYNTAX: Array<{ pattern: RegExp; message: (m: RegExpExecArray) => string; group?: number }> = [
   { pattern: /`/, message: () => '「`」は Oracle では使えません。名前を囲むなら「"」で囲んでください' },
-  { pattern: /<=>/, message: () => '「<=>」は Oracle にありません。NULL どうしを比べるなら IS NULL を使ってください' },
+  {
+    pattern: /<=>/,
+    message: () => '「<=>」（23ai のベクトルのコサイン距離）には対応していません。NULL どうしを比べるなら IS NULL で書いてください',
+  },
   { pattern: /&&/, message: () => '「&&」は Oracle にありません。AND と書いてください' },
   { pattern: /(?<![\p{L}\p{N}_$#"])#/u, message: () => '「#」は Oracle ではコメントになりません。コメントは -- か /* */ で書いてください' },
   {
     pattern: /\b(UNION|INTERSECT|MINUS|EXCEPT)\s+DISTINCT\b/i,
-    message: (m) => `「${m[0].replace(/\s+/g, ' ').toUpperCase()}」は Oracle にありません。重複をまとめるなら ${m[1]!.toUpperCase()} だけを書いてください`,
+    message: (m) =>
+      `「${m[0].replace(/\s+/g, ' ').toUpperCase()}」には対応していません。DISTINCT を消しても、重複をまとめる ${m[1]!.toUpperCase()} になります`,
   },
   { pattern: /\bSTRAIGHT_JOIN\b/i, message: () => '「STRAIGHT_JOIN」は Oracle にありません。結合の順は /*+ LEADING(…) */ のヒントで指定してください' },
   { pattern: /\b(?:USE|FORCE|IGNORE)\s+(?:INDEX|KEY)\b/i, message: () => '索引の指定（USE INDEX など）は Oracle にありません。/*+ INDEX(…) */ のヒントで書いてください' },

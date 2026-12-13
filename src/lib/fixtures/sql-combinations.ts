@@ -184,6 +184,13 @@ export const NAMINGS: readonly Naming[] = [
   // 引用符で囲んだ名前は大文字と小文字を区別する。引用符なしの名前（大文字になる）と同じ表を指すように大文字で書く
   { name: '二重引用符で囲んだ名前', rename: (table) => `"${table.toUpperCase()}"`, expected: (table) => table },
   { name: '日本語の名前', rename: (table) => `売上_${table}`, expected: (table) => `売上_${table}` },
+  // 二重引用符の中の文字を SQL の一部と読み違えないか（括弧・カンマ・句の語・ほかの表の名前と「.」）。
+  // SET の項目の区切りを探すループが、二重引用符の中の WHERE や括弧で止まっていた
+  {
+    name: '括弧・カンマ・句の語を含む二重引用符の名前',
+    rename: (table) => `"${table.toUpperCase()} (O.A), WHERE"`,
+    expected: (table) => `${table} (o.a), where`,
+  },
 ];
 
 function applyNaming(sql: string, naming: Naming): string {

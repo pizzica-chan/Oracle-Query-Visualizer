@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   isHintCommentStart,
+  findQualifierReferences,
   isLineCommentStart,
   maskNonCode,
   readBalancedParenEnd,
@@ -87,5 +88,22 @@ describe('sql-lex', () => {
       expect(masked).not.toContain('"B"');
       expect(masked).toContain('FROM t');
     });
+  });
+});
+
+describe('findQualifierReferences', () => {
+  const names = (text: string) => findQualifierReferences(text).map((reference) => reference.name);
+
+  it('引用符なしの名前・引用符で囲んだ名前・日本語の名前・スキーマ名付きの参照・「.」の前の空白を返す', () => {
+    expect(names('o.a = "E E".b AND 売上.c = s.p.d AND q . e = 1 AND x#1.f = 1')).toEqual(['o', 'E E', '売上', 's', 'p', 'q', 'x#1']);
+  });
+
+  it('文字列・代替引用符の文字列・コメント・引用符で囲んだ名前の中の「名前.」は返さない', () => {
+    expect(names(`o.note = 'p.x' AND o.v = q'[u.y]' /* q.y */ AND "x r.y".a = 1 -- t.z`)).toEqual(['o', 'o', 'x r.y']);
+  });
+
+  it('範囲は名前（引用符を含む）を指す', () => {
+    const text = 'a = "E E".b';
+    expect(findQualifierReferences(text).map((reference) => text.slice(reference.start, reference.end))).toEqual(['"E E"']);
   });
 });
