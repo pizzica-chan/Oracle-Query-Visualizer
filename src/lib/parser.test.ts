@@ -352,6 +352,16 @@ describe('UPDATE の SET の左辺に、スキーマ名付きの列（schema.tab
     expect(setClausesOf('UPDATE s.o SET (s.o.a, s.o.b) = (SELECT 1, 2 FROM dual)').map((set) => set.schema)).toEqual(['s', 's']);
   });
 
+  it('前の項目の列の名前が二重引用符の中に WHERE・括弧・カンマを含んでも、後ろの項目のスキーマ名を戻す', () => {
+    for (const column of ['"where"', '"a(b"', '"a,b"']) {
+      expect(setClausesOf(`UPDATE s.o SET o.${column} = 1, s.o.v = 2`).map((set) => set.schema)).toEqual([undefined, 's']);
+      expect(setClausesOf(`UPDATE s.o SET (o.${column}, s.o.v) = (SELECT 1, 2 FROM dual)`).map((set) => set.schema)).toEqual([
+        undefined,
+        's',
+      ]);
+    }
+  });
+
   it('二重引用符で囲んだ名前と、文字列の中の schema.table.column = は、書いたとおりに扱う', () => {
     expect(setClausesOf(`UPDATE "My S"."売上" SET "My S"."売上".v = 'a.b.c = 1'`).map((set) => set.label)).toEqual([
       `"My S".売上.v = 'a.b.c = 1'`,

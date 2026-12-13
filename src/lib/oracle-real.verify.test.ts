@@ -47,6 +47,12 @@ interface Statement {
   sql: string;
 }
 
+/** SQL の中のバインド変数（:id）の名前。文字列と引用符で囲んだ名前とコメントの中は見ない */
+function bindVariableNames(sql: string): string[] {
+  const code = sql.replace(/'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|\/\*[\s\S]*?\*\//g, ' ');
+  return [...new Set([...code.matchAll(/(?<![\w:]):([A-Za-z]\w*)/g)].map((match) => match[1]!))];
+}
+
 /**
  * 文を 1 つずつ実行し、エラーになった文と、そのエラーを返す。
  * 文の前に PROMPT で印を出し、印のあとに出たエラーをその文のものとする
@@ -55,12 +61,18 @@ function runStatements(setup: string[], statements: Statement[]): { name: string
   const lines = ['SET FEEDBACK OFF', 'SET HEADING OFF', 'SET PAGESIZE 0', 'SET SQLBLANKLINES ON', 'SET DEFINE OFF', 'SET SQLTERMINATOR OFF', 'WHENEVER SQLERROR CONTINUE', ...setup];
   statements.forEach((statement, index) => {
     lines.push(`PROMPT @@CASE ${index}`);
-    // 空行を除き、文の終わりは単独の「/」で示す（SQLTERMINATOR OFF なので、行末の ; では文を終えない）。& は置換変数にしない（DEFINE OFF）
-    lines.push(statement.sql.trim().replace(/;\s*$/, '').split('\n').filter((line) => line.trim()).join('\n'));
+    // バインド変数（:id）は、SQL*Plus で宣言しないと Oracle に渡せない
+    for (const name of bindVariableNames(statement.sql)) lines.push(`VARIABLE ${name} NUMBER`);
+    // 前後の「;」はクライアントの文の区切りなので外す。空行を除き、文の終わりは単独の「/」で示す
+    // （SQLTERMINATOR OFF なので、行末の ; では文を終えない）。& は置換変数にしない（DEFINE OFF）
+    const sql = statement.sql.trim().replace(/^(?:;\s*)+/, '').replace(/;\s*$/, '');
+    lines.push(sql.split('\n').filter((line) => line.trim()).join('\n'));
     lines.push('/');
   });
   lines.push('PROMPT @@END', 'EXIT');
   const result = sqlplus(lines.join('\n'));
+  // 最後まで実行したことの印。SQL*Plus を起動できなかったときや途中で止まったときに、エラーが無いことを成功と取り違えない
+  if (!/^@@END$/m.test(result.stdout ?? '')) throw new Error(`SQL*Plus が最後の文まで実行していません: ${result.error ?? result.stderr}`);
   const failures: { name: string; sql: string; error: string }[] = [];
   let current: Statement | null = null;
   for (const line of result.stdout.split(/\r?\n/)) {
@@ -70,7 +82,8 @@ function runStatements(setup: string[], statements: Statement[]): { name: string
       continue;
     }
     if (line.trim() === '@@END') current = null;
-    const error = /^(ORA-\d{5}): (.*)$/.exec(line.trim());
+    // SP2- は SQL*Plus が文を Oracle に渡せなかったときのエラー（SQL の文と見なせなかった、など）
+    const error = /^((?:ORA-\d{5})|(?:SP2-\d{4})): (.*)$/.exec(line.trim());
     if (error && current) failures.push({ name: current.name, sql: current.sql, error: `${error[1]}: ${error[2]}` });
   }
   return failures;
@@ -101,7 +114,10 @@ describe.skipIf(!enabled)('本物の Oracle Database 23ai Free で確かめる',
   it('ケース集で成功するとした SQL は、Oracle で構文の誤りにならない', () => {
     ensureOracle();
     const statements = SQL_TEST_CASES.filter((c) => c.expectSuccess).map(({ name, sql }) => ({ name, sql }));
-    const failures = runStatements([], statements).filter((f) => SYNTAX_ERROR_CODES.has(f.error.split(':')[0]!));
+    const failures = runStatements([], statements).filter((f) => {
+      const code = f.error.split(':')[0]!;
+      return SYNTAX_ERROR_CODES.has(code) || code.startsWith('SP2-');
+    });
     expect(failures.map((f) => `${f.name}\n    ${f.sql}\n    → ${f.error}`)).toEqual([]);
   }, 1_800_000);
 });

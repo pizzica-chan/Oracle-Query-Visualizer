@@ -1506,17 +1506,33 @@ function stripSetColumnSchemas(state: ProcessState): SetColumnSchema[] {
       if (close != null) {
         for (let item = open + 1; item < close; ) {
           stripAt(SET_TUPLE_QUALIFIED_COLUMN_RE, item);
-          const comma = masked.indexOf(',', item);
-          if (comma < 0 || comma >= close) break;
+          // 引用符で囲んだ名前の中のカンマは数えない
+          let comma = -1;
+          for (let i = item; i < close; i += 1) {
+            if (masked[i] === '"') {
+              const end = masked.indexOf('"', i + 1);
+              if (end < 0) break;
+              i = end;
+            } else if (masked[i] === ',') {
+              comma = i;
+              break;
+            }
+          }
+          if (comma < 0) break;
           item = comma + 1;
         }
       }
     }
     // 次の項目へ（深さ 0 のカンマ）。深さ 0 の WHERE・RETURNING・LOG ERRORS で SET の並びが終わる
+    // （引用符で囲んだ名前の中の括弧・カンマ・語は数えない）
     let next = -1;
     for (let i = pos, d = 0; i < masked.length; i += 1) {
       const ch = masked[i]!;
-      if (ch === '(') d += 1;
+      if (ch === '"') {
+        const end = masked.indexOf('"', i + 1);
+        if (end < 0) break;
+        i = end;
+      } else if (ch === '(') d += 1;
       else if (ch === ')') d -= 1;
       else if (d === 0 && ch === ',') {
         next = i + 1;
