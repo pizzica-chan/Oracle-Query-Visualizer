@@ -42,6 +42,7 @@ export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
   // サブクエリと WITH
   { name: 'WITH の再帰（列の名前）', sql: 'WITH r (n) AS (SELECT 1 FROM DUAL UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT n FROM r' },
   { name: '行の値の IN', sql: 'SELECT * FROM t1 WHERE (a, b) IN ((1, 2), (3, 4))' },
+  { name: 'IN の並びの中のサブクエリ', sql: 'SELECT * FROM t1 WHERE a IN ((SELECT MAX(a) FROM o), 5)' },
   { name: 'ALL のサブクエリ', sql: 'SELECT * FROM t1 WHERE a > ALL (SELECT a FROM o)' },
   { name: 'ANY の値の並び', sql: 'SELECT * FROM t1 WHERE a = ANY (1, 2, 3)' },
   { name: '行のサブクエリの比較', sql: 'SELECT * FROM t1 WHERE (a, b) = (SELECT a, b FROM o WHERE id = 1)' },
@@ -50,6 +51,8 @@ export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
   { name: 'EXCEPT（23ai）', sql: 'SELECT a FROM t1 EXCEPT SELECT a FROM o' },
   { name: 'INTERSECT', sql: 'SELECT a FROM t1 INTERSECT SELECT a FROM o' },
   { name: 'MINUS ALL と INTERSECT ALL と EXCEPT ALL', sql: 'SELECT a FROM t1 MINUS ALL SELECT a FROM o INTERSECT ALL SELECT a FROM p EXCEPT ALL SELECT b FROM p' },
+  { name: '集合演算の右側の括弧', sql: 'SELECT a FROM t1 UNION (SELECT a FROM o MINUS SELECT a FROM p)' },
+  { name: '集合演算の右側だけの括弧と行数の制限', sql: 'SELECT a FROM t1 UNION ALL (SELECT a FROM o ORDER BY a FETCH FIRST 1 ROWS ONLY)' },
   { name: '括弧で囲んだ SELECT の後ろの ORDER BY と FETCH FIRST', sql: '(SELECT a FROM t1) ORDER BY a FETCH FIRST ROW ONLY' },
   // 式と関数
   { name: '|| の連結', sql: "SELECT a || '-' || b FROM t1" },
@@ -88,6 +91,7 @@ export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
   { name: 'JSON_VALUE の RETURNING と DEFAULT', sql: "SELECT JSON_VALUE(c, '$.x' RETURNING NUMBER DEFAULT 0 ON ERROR), JSON_QUERY(c, '$.y' WITH WRAPPER) FROM t1" },
   { name: 'JSON_OBJECT と JSON_ARRAYAGG', sql: "SELECT JSON_OBJECT('a' VALUE a, KEY 'b' VALUE b, 'c' : c ABSENT ON NULL), JSON_ARRAYAGG(a ORDER BY b DESC NULLS LAST RETURNING CLOB) FROM t1 GROUP BY a, b, c" },
   { name: 'XMLAGG とメソッド', sql: "SELECT XMLAGG(XMLELEMENT(e, c) ORDER BY id).EXTRACT('//text()').getClobVal() FROM t1" },
+  { name: 'APPROX_COUNT(*)', sql: 'SELECT a, APPROX_COUNT(*) FROM t1 GROUP BY a HAVING APPROX_RANK(ORDER BY APPROX_COUNT(*) DESC) <= 5' },
   { name: 'RATIO_TO_REPORT', sql: 'SELECT a, RATIO_TO_REPORT(b) OVER () FROM t1' },
   { name: 'FROM DUAL の EXISTS のサブクエリ', sql: 'SELECT 1 FROM DUAL WHERE EXISTS (SELECT a FROM t1)' },
   { name: 'IS JSON', sql: 'SELECT * FROM t1 WHERE c IS JSON' },

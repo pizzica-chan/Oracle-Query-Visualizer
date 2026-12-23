@@ -8,7 +8,7 @@ import {
   UPDATE_SAMPLE_SQL,
   DELETE_SAMPLE_SQL,
 } from './parser';
-import { collectAllNestedQueries, countNestedItems, hasUnion } from './query-utils';
+import { collectAllNestedQueries, collectSubqueriesExcludingUnionBranches, countNestedItems, hasUnion } from './query-utils';
 
 describe('UNION / サブクエリ', () => {
   it('UNION_SAMPLE_SQL を全ブランチ解析する', () => {
@@ -200,28 +200,52 @@ describe('括弧で囲んだ SELECT の集合演算を、さらに括弧の中�
     return result.error;
   }
 
+  /** 解析結果の中の集合演算を、`x UNION y LIMIT 1` の形の文字列にする。ブランチごとの行数の制限は括弧で囲む */
+  function setOperationsOf(sql: string): string[] {
+    const result = parseOracleQuery(sql);
+    if (!result.success) throw new Error(`${sql}\n${result.error.message}`);
+    const queries = [result.query, ...collectSubqueriesExcludingUnionBranches(result.query)];
+    return queries.filter(hasUnion).map((query) => {
+      const branches = query.unionBranches!.map(({ operator, query: branch }) => {
+        const name = branch.tables[0]!.table + (branch.limit ? `(${branch.limit})` : '');
+        return operator ? `${operator} ${name}` : name;
+      });
+      return branches.join(' ') + (query.limit ? ` LIMIT ${query.limit}` : '');
+    });
+  }
+
   it.each([
-    ['IN', 'SELECT id FROM users WHERE id IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
-    ['NOT IN と UNION ALL', 'SELECT id FROM users WHERE id NOT IN ((SELECT a FROM x) UNION ALL (SELECT b FROM y))', 'UNION ALL'],
-    ['MINUS', 'SELECT id FROM users WHERE id IN ((SELECT a FROM x) MINUS (SELECT b FROM y))', 'MINUS'],
-    ['= ANY', 'SELECT id FROM users WHERE id = ANY ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
-    ['UPDATE の SET', 'UPDATE users SET v = ((SELECT a FROM x) INTERSECT (SELECT b FROM y))', 'INTERSECT'],
-    ['DELETE の WHERE', 'DELETE FROM users WHERE id IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'UNION'],
-  ])('%s: 構文の誤りではなく、未対応と書き、演算子の語を指す', (_label, sql, keyword) => {
-    const error = errorOf(sql);
-    expect(error.message).toContain(`式の中のサブクエリで、括弧で囲んだ SELECT を「${keyword}」でつなぐ書き方`);
-    expect(error.message).toContain('には対応していません');
-    expect(error.message).not.toContain('構文を解釈できません');
-    expect(sql.slice(error.span!.start, error.span!.end)).toBe(keyword);
+    ['SELECT id FROM users WHERE id IN ((SELECT a FROM x) UNION (SELECT b FROM y))', 'x UNION y'],
+    ['SELECT id FROM users WHERE id NOT IN ((SELECT a FROM x) UNION ALL (SELECT b FROM y))', 'x UNION ALL y'],
+    ['SELECT id FROM users WHERE id = ANY ((SELECT a FROM x) UNION (SELECT b FROM y))', 'x UNION y'],
+    ['UPDATE users SET v = ((SELECT a FROM x) INTERSECT (SELECT b FROM y))', 'x INTERSECT y'],
+    ['DELETE FROM users WHERE id IN ((SELECT a FROM x) MINUS (SELECT b FROM y))', 'x MINUS y'],
+    ['SELECT * FROM t LEFT JOIN (((SELECT a FROM x) UNION (SELECT b FROM y))) d ON d.a = t.a', 'x UNION y'],
+    ['SELECT a FROM x UNION (SELECT b FROM y)', 'x UNION y'],
+    ['SELECT a FROM x UNION (SELECT b FROM y FETCH FIRST 1 ROWS ONLY) UNION ALL SELECT c FROM z FETCH FIRST 5 ROWS ONLY', 'x UNION y(1) UNION ALL z LIMIT 5'],
+    ['(SELECT a FROM x UNION SELECT b FROM y) MINUS SELECT c FROM z', 'x UNION y MINUS z'],
+    ['(SELECT a FROM x UNION SELECT b FROM y) INTERSECT SELECT c FROM z', 'x UNION y INTERSECT z'],
+    ['SELECT a FROM x UNION ALL (SELECT b FROM y UNION ALL SELECT c FROM z)', 'x UNION ALL y UNION ALL z'],
+    ['WITH c AS (SELECT 1 AS a FROM dual) (SELECT a FROM c) UNION (SELECT b FROM y) FETCH FIRST 3 ROWS ONLY', 'c UNION y LIMIT 3'],
+    ['WITH c AS (SELECT a FROM x UNION (SELECT b FROM y)) SELECT * FROM c', 'x UNION y'],
+  ])('結果の変わらない括弧を外して、すべてのブランチを読む: %s', (sql, expected) => {
+    expect(setOperationsOf(sql)).toContain(expected);
   });
 
   it.each([
-    ['FROM', 'SELECT * FROM (((SELECT a FROM x) UNION (SELECT b FROM y))) d'],
-    ['LEFT JOIN', 'SELECT * FROM t LEFT JOIN (((SELECT a FROM x) UNION (SELECT b FROM y))) d ON d.a = t.a'],
-  ])('%s の派生テーブルで括弧を重ねたときは、派生テーブルの書き方として案内する', (_label, sql) => {
-    const message = errorOf(sql).message;
-    expect(message).toContain('FROM の派生テーブルで');
-    expect(parseOracleQuery(sql.replace('(((', '((').replace(')))', '))')).success).toBe(true);
+    'SELECT a FROM x UNION (SELECT b FROM y UNION ALL SELECT c FROM z)',
+    'SELECT a FROM x MINUS (SELECT b FROM y MINUS SELECT c FROM z)',
+    'SELECT a FROM x INTERSECT (SELECT b FROM y UNION SELECT c FROM z)',
+    'SELECT a FROM x UNION (SELECT b FROM y INTERSECT SELECT c FROM z)',
+  ])('外すと結果の変わる括弧は外さず、未対応と書く: %s', (sql) => {
+    expect(errorOf(sql).message).toContain('括弧の中で集合演算をまとめる書き方');
+  });
+
+  it('行数の制限のあるブランチの括弧は外さず、未対応と書いて演算子の語を指す', () => {
+    const sql = 'SELECT id FROM users WHERE id IN ((SELECT a FROM x FETCH FIRST 1 ROWS ONLY) UNION ALL (SELECT b FROM y))';
+    const error = errorOf(sql);
+    expect(error.message).toContain('には対応していません');
+    expect(sql.slice(error.span!.start, error.span!.end)).toBe('UNION ALL');
   });
 
   it('パーサーが読める形（EXISTS、括弧 1 組の派生テーブル）は、そのまま解析する', () => {

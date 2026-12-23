@@ -261,7 +261,9 @@ function formatFunctionArgs(args: any[]): ExprText {
   args.forEach((arg: any, index: number) => {
     const isKeyword = arg?.type === 'origin';
     // キーワード（LEADING・FROM など）は、ほかのキーワードと同じく大文字で書く。パーサーは書いたとおりに持つ
-    const text = isKeyword ? mapPlainText(exprToText(arg), (s) => s.toUpperCase()) : exprToText(arg);
+    // `APPROX_COUNT(*)` のような、パーサーが COUNT として読まない関数の * は、列の並びの形で来る
+    const value = arg?.expr?.column === '*' ? arg.expr : arg;
+    const text = isKeyword ? mapPlainText(exprToText(value), (s) => s.toUpperCase()) : exprToText(value);
     if (index > 0) pieces.push(isKeyword || prevWasKeyword ? ' ' : ', ');
     pieces.push(text);
     prevWasKeyword = isKeyword;
@@ -2395,6 +2397,7 @@ const UNSUPPORTED_SYNTAX: Array<{ pattern: RegExp; message: string }> = [
     pattern: /(?<![\p{L}\p{N}_$#.])\p{L}[\p{L}\p{N}_$#]*(?:\s*\.\s*\p{L}[\p{L}\p{N}_$#]*){3,}(?![\p{L}\p{N}_$#]|\s*[.(])/u,
     message: '「.」を 3 つ以上続けた名前（オブジェクト型の列の属性）は未対応です',
   },
+  { pattern: /\bAPPROX_RANK\s*\(/i, message: 'APPROX_RANK は未対応です' },
   { pattern: /\)\s*OVERLAPS\s*\(/i, message: 'OVERLAPS（期間が重なるかを調べる条件）は未対応です' },
   { pattern: /\bIS\s+(?:NOT\s+)?OF\b/i, message: 'IS OF（オブジェクトの型を調べる条件）は未対応です' },
   {
@@ -2828,14 +2831,14 @@ export function parseOracleQuery(sql: string): ParseResult {
       ), tableModifiers), orderSiblingsSpans);
 
     if (first.type === 'select') {
-      // `SELECT … UNION (SELECT …)` は右側のブランチがエラーにならずに AST から消えるか、別の形に化ける。
-      // サブクエリの中でも同じで、そのまま解析すると集合演算の無い SELECT として表示してしまう
+      // 括弧の付け方によっては、右側のブランチがエラーにならずに AST から消えるか、別の形に化ける（`SELECT … UNION (SELECT …)`。
+      // この形は前処理で読める形にしている）。そのまま解析すると集合演算の無い SELECT として表示してしまう
       if (countSetOperatorKeywords(maskNonCode(preprocessed)) > countSetOperatorsInAst(first)) {
         return {
           success: false,
           error: {
             message:
-              '集合演算（UNION / MINUS / INTERSECT）の一部のブランチを解析できませんでした。右側だけを括弧で囲む書き方（SELECT … UNION (SELECT …)）には対応していません。両側を括弧で囲むか、括弧を外してください',
+              '集合演算（UNION / MINUS / INTERSECT）の一部のブランチを解析できませんでした。この括弧の付け方には対応していません。両側を括弧で囲むか、括弧を外すと、解析できることがあります',
           },
         };
       }
@@ -3365,7 +3368,7 @@ const NESTED_SET_OPERATOR_RE = /\b(?:UNION|MINUS|INTERSECT|EXCEPT)\b/i;
 const SET_OPERAND_PREFIX_RE = /(?:^|\b(?:UNION|MINUS|INTERSECT|EXCEPT)(?:\s+(?:ALL|DISTINCT))?)\s*$/i;
 
 /**
- * 集合演算の項にした括弧の中に、さらに集合演算を書いた形（`(SELECT … MINUS SELECT …) INTERSECT SELECT …`）。
+ * 集合演算の項にした括弧の中に、さらに集合演算を書いた形（`SELECT … MINUS (SELECT … UNION SELECT …)`）。外しても結果の変わらない括弧は、前処理が外してある。
  * SQL パーサーはこの括弧を読めず、括弧の中の 2 つ目の SELECT でエラーにするので、エラーの位置だけでは原因が分からない
  */
 function nestedSetOperationCause(masked: string): { message: string; span: SourceSpan } | null {
@@ -3392,7 +3395,7 @@ function nestedSetOperationCause(masked: string): { message: string; span: Sourc
     }
     if (!NESTED_SET_OPERATOR_RE.test(inner)) continue;
     return {
-      message: '括弧の中で集合演算をまとめる書き方（(SELECT … MINUS SELECT …) INTERSECT SELECT …）には対応していません',
+      message: '括弧の中で集合演算をまとめる書き方（SELECT … MINUS (SELECT … UNION SELECT …)）には対応していません',
       span: { start: i, end },
     };
   }

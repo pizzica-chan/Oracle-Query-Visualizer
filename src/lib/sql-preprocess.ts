@@ -1748,6 +1748,153 @@ function unwrapRedundantSetOperationParens(state: ProcessState): SourceSpan[] {
   return unwrapped;
 }
 
+/** 並び順と行数の制限の始まり */
+const ROW_ORDER_OR_LIMIT_RE = /\b(?:ORDER\s+(?:SIBLINGS\s+)?BY|OFFSET|FETCH)\b/i;
+
+/** 集合演算の 1 つのブランチ。括弧で囲んでいれば open と close（閉じ括弧の直後）を持つ */
+interface SetBranch {
+  start: number;
+  /** 括弧で囲んでいないブランチの終わり（次の演算子か、問い合わせの終わり） */
+  end: number;
+  parens?: { open: number; close: number };
+}
+
+interface SetOperation {
+  hasWith: boolean;
+  branches: SetBranch[];
+  /** branches[i] と branches[i + 1] の間の演算子。DISTINCT は省いた形にそろえる */
+  operators: string[];
+}
+
+const SET_OPERATOR_AT_RE = /(UNION|INTERSECT|MINUS|EXCEPT)(?:\s+(ALL|DISTINCT))?(?![\w$#])/iy;
+const QUERY_START_RE = /\s*(?:\(|(?:SELECT|WITH)\b)/iy;
+
+/** masked の start から end までに書いた問い合わせを、集合演算のブランチに分ける。問い合わせでなければ null */
+function splitSetOperation(masked: string, start: number, end: number): SetOperation | null {
+  let pos = skipMaskedWhitespace(masked, start);
+  const hasWith = /^WITH$/i.test(readWord(masked, pos)?.word ?? '');
+  const branches: SetBranch[] = [];
+  const operators: string[] = [];
+  let branch: SetBranch | null = null;
+  /** ブランチの始まる所か。問い合わせの最初、演算子の後ろ、WITH の問い合わせの閉じ括弧の後ろ */
+  let atBranchStart = true;
+  while (pos < end) {
+    const ch = masked[pos]!;
+    if (ch === '(') {
+      const close = readBalancedParenEnd(masked, pos);
+      if (close == null || close > end) return null;
+      QUERY_START_RE.lastIndex = pos + 1;
+      if (!branch && atBranchStart && QUERY_START_RE.test(masked)) {
+        branch = { start: pos, end: close, parens: { open: pos, close } };
+        branches.push(branch);
+      }
+      atBranchStart = true;
+      pos = close;
+      continue;
+    }
+    if (!isWordChar(ch) || isWordChar(masked[pos - 1]) || masked[pos - 1] === '.') {
+      if (!/\s/.test(ch)) atBranchStart = false;
+      pos += 1;
+      continue;
+    }
+    SET_OPERATOR_AT_RE.lastIndex = pos;
+    const operator = SET_OPERATOR_AT_RE.exec(masked);
+    if (operator) {
+      if (!branch) return null;
+      if (!branch.parens) branch.end = pos;
+      operators.push(operator[1]!.toUpperCase() + (operator[2]?.toUpperCase() === 'ALL' ? ' ALL' : ''));
+      pos += operator[0].length;
+      branch = null;
+      atBranchStart = true;
+      continue;
+    }
+    const word = readWord(masked, pos);
+    if (!branch && atBranchStart && word?.word.toUpperCase() === 'SELECT') {
+      branch = { start: pos, end };
+      branches.push(branch);
+    }
+    atBranchStart = false;
+    pos = word ? word.end : pos + 1;
+  }
+  return branch && branches.length === operators.length + 1 ? { hasWith, branches, operators } : null;
+}
+
+/** 括弧で囲んだブランチ index の括弧を外しても、集合演算の結果が変わらないか */
+function canUnwrapBranch(masked: string, { branches, operators }: SetOperation, index: number): boolean {
+  let { open, close } = branches[index]!.parens!;
+  let inner = splitSetOperation(masked, open + 1, close - 1);
+  const body = masked.slice(open + 1, close - 1);
+  if (/^\s*WITH\b/i.test(body)) return false;
+  // 括弧を重ねていれば、いちばん内側の集合演算で決める
+  while (inner?.operators.length === 0 && inner.branches[0]!.parens) {
+    ({ open, close } = inner.branches[0]!.parens);
+    inner = splitSetOperation(masked, open + 1, close - 1);
+  }
+  // 括弧の中の ORDER BY と行数の制限はそのブランチだけに掛かる。外すと結果全体に掛かってしまう
+  if (!inner || ROW_ORDER_OR_LIMIT_RE.test(flattenNestedParens(body))) return false;
+  // 集合演算の優先順位はどれも同じで、左から順に評価する（SQL Language Reference「The Set Operators」）ので、
+  // 左端のまとまりの括弧は外しても同じ。右側のまとまりは、同じ演算子でつながっているときだけ同じになる
+  // （MINUS と EXCEPT は、同じ演算子でも変わる）
+  if (inner.operators.length === 0 || index === 0) return true;
+  const before = operators[index - 1]!;
+  return !/^(?:MINUS|EXCEPT)/.test(before) && inner.operators.every((operator) => operator === before);
+}
+
+/**
+ * 集合演算のブランチを囲む括弧のうち、SQL パーサーが読めない形を、結果の変わらない読める形にする。
+ * SQL パーサーは `SELECT … UNION (SELECT …)` の右側を黙って読み飛ばし、`WITH c AS (…) (SELECT …)`、
+ * 式の中の `IN ((SELECT …) UNION …)`、`(SELECT … UNION SELECT …) UNION …` を構文エラーにする。
+ * 外しても結果の変わらない括弧は空白にする。ORDER BY や行数の制限のあるブランチの括弧は外せないので、
+ * 前にある括弧の無いブランチを括弧で囲む。空白にした括弧の元 SQL の範囲を返す
+ */
+function normalizeSetOperationParens(state: ProcessState): SourceSpan[] {
+  const unwrapped: SourceSpan[] = [];
+  let masked = maskNonCode(state.sql);
+  if (!SET_OPERATOR_RE.test(masked) && !/^\s*WITH\b/i.test(masked)) return unwrapped;
+  const statementEnd = masked.search(/;\s*$/);
+  const regions = [{ start: 0, end: statementEnd < 0 ? masked.length : statementEnd, nested: false }];
+  for (let open = masked.indexOf('('); open >= 0; open = masked.indexOf('(', open + 1)) {
+    QUERY_START_RE.lastIndex = open + 1;
+    if (!QUERY_START_RE.test(masked) || !isNonCallParen(masked, open)) continue;
+    const close = readBalancedParenEnd(masked, open);
+    if (close != null) regions.push({ start: open + 1, end: close - 1, nested: true });
+  }
+  const wraps: { at: number; text: string }[] = [];
+  // 内側の括弧を外すと、外側のまとまりの演算子の並びが変わるので、内側から決める
+  for (const { start, end, nested } of regions.reverse()) {
+    for (;;) {
+      const operation = splitSetOperation(masked, start, end);
+      if (!operation) break;
+      const { branches, hasWith } = operation;
+      const wrapped = branches.flatMap((branch) => (branch.parens ? [branch.parens] : []));
+      if (wrapped.length === 0) break;
+      const holdsOperation = wrapped.some(({ open, close }) => SET_OPERATOR_RE.test(masked.slice(open, close)));
+      if (branches.length === 1 && !hasWith && !holdsOperation) break;
+      // 最後の括弧付きのブランチより前にある、括弧の無いブランチ
+      const lastOpen = wrapped[wrapped.length - 1]!.open;
+      const bare = branches.filter((branch) => !branch.parens && branch.start < lastOpen);
+      if (!nested && !hasWith && bare.length === 0 && !holdsOperation) break;
+      const removable = branches.flatMap((branch, index) => (branch.parens && canUnwrapBranch(masked, operation, index) ? [branch.parens] : []));
+      if (removable.length === wrapped.length || (holdsOperation && removable.length > 0)) {
+        for (const position of removable.flatMap(({ open, close }) => [open, close - 1])) {
+          unwrapped.push(originalSpanForProcessedRange(state, position, position + 1));
+          blankOut(state, position, position + 1);
+        }
+        masked = maskNonCode(state.sql);
+        continue;
+      }
+      if (hasWith) break;
+      for (const branch of bare) {
+        wraps.push({ at: branch.start, text: '(' }, { at: masked.slice(0, branch.end).trimEnd().length, text: ')' });
+      }
+      break;
+    }
+  }
+  wraps.sort((a, b) => b.at - a.at);
+  for (const { at, text } of wraps) spliceProcessed(state, at, at, text);
+  return unwrapped;
+}
+
 // ---------------------------------------------------------------------------
 
 export function preprocessSqlForParser(sql: string): PreprocessResult {
@@ -1757,7 +1904,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
 
   rewriteAlternativeQuotes(state);
   // 行制限句を探すより前に外す。外したあとの FETCH は集合演算の最後の句として読める
-  const redundantSetOperationParens = unwrapRedundantSetOperationParens(state);
+  const redundantSetOperationParens = [...unwrapRedundantSetOperationParens(state), ...normalizeSetOperationParens(state)];
   const setColumnSchemas = stripSetColumnSchemas(state);
 
   const hints = collectOptimizerHints(state);

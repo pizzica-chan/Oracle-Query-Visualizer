@@ -36,7 +36,7 @@ const NUMBER_RE = /(?:\d+(?:\.(?!\.)\d*)?|\.\d+)(?:[eE][+-]?\d+)?[fFdD]?(?![\p{L
 const BIND_RE = /:(?:\d+|[\p{L}][\p{L}\p{N}_$#]*)|&&?[\p{L}\p{N}][\p{L}\p{N}_$#]*\.?/uy;
 const PUNCT_RE = /=>|\|\||<=|>=|<>|!=|\^=|[^]/y;
 
-function tokenize(sql: string): Token[] {
+export function tokenize(sql: string): Token[] {
   const tokens: Token[] = [];
   const at = (re: RegExp, pos: number): string | null => {
     re.lastIndex = pos;

@@ -355,11 +355,14 @@ WHERE t.total > 1000`,
     errorContains: '括弧でまとめた JOIN',
   },
   {
-    name: '集合演算の右側だけを括弧で囲むとブランチが消えるので、未対応と伝える',
-    category: 'error',
-    sql: 'SELECT a.x FROM a MINUS (SELECT b.x FROM b)',
-    expectSuccess: false,
-    errorContains: '右側だけを括弧で囲む',
+    name: '集合演算の右側だけを括弧で囲んでも、右側のブランチを落とさない',
+    category: 'oracle',
+    sql: 'SELECT a.x FROM a MINUS (SELECT b.x FROM b ORDER BY b.x FETCH FIRST 1 ROWS ONLY) UNION SELECT c.x FROM c',
+    expectSuccess: true,
+    assert: (q) => {
+      const branches = q.unionBranches?.map((b) => `${b.operator ?? ''} ${b.query.tables[0]?.table}${b.query.limit ?? ''}`).join(',');
+      if (branches !== ' a,MINUS b1,UNION c') throw new Error(branches);
+    },
   },
   {
     name: 'FROM がサブクエリのサブクエリを、内部の仮の名前（derived）を出さずに要約する',
@@ -502,7 +505,7 @@ ORDER SIBLINGS BY e.id`;
   {
     name: '括弧の中で集合演算をまとめる書き方は、未対応と伝える',
     category: 'error',
-    sql: '(SELECT x FROM t1 MINUS SELECT x FROM t2) INTERSECT SELECT x FROM t3',
+    sql: 'SELECT x FROM t1 MINUS (SELECT x FROM t2 UNION SELECT x FROM t3)',
     expectSuccess: false,
     errorContains: '括弧の中で集合演算をまとめる書き方',
   },
