@@ -1,3 +1,4 @@
+import { expandJoinGroups } from './join-group';
 import type { ConditionNode, JoinEdge, ParsedQuery, SelectColumn, SetClause, SourceSpan, TableModifier, TableRef } from './types';
 import { formatJoinDisplayType } from './parser';
 import { getUpdateTargetTables } from './query-utils';
@@ -443,6 +444,7 @@ function cteLabel(table: TableRef): string {
 
 function tablePrimaryName(table: TableRef): string {
   if (table.cteName) return cteLabel(table);
+  if (table.joinGroupNames) return table.displayName;
   if (table.isDerived) {
     const base = table.alias || table.table;
     return derivedTableLabelAlreadyPresent(base) ? base : `${base}（派生テーブル）`;
@@ -503,7 +505,7 @@ function tableQualifierPrefixes(table: TableRef): string[] {
 
 function replaceTableQualifiersInExpression(expression: string, tables: TableRef[]): string {
   let result = expression;
-  const replacements = tables
+  const replacements = expandJoinGroups(tables)
     .flatMap((table) =>
       tableQualifierPrefixes(table).map((prefix) => ({
         prefix,
@@ -586,6 +588,7 @@ function scopeTableLabel(table: TableRef): string {
 
 function tableLabel(table: TableRef): string {
   if (table.cteName) return cteLabel(table);
+  if (table.joinGroupNames) return table.displayName;
   if (table.isDerived) {
     return derivedTableLabelAlreadyPresent(table.displayName)
       ? table.displayName

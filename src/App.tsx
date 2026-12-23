@@ -5,6 +5,7 @@ import { SqlEditor, type EditorStatus } from './components/SqlEditor';
 import { WelcomePanel } from './components/WelcomePanel';
 import { useCaretSourceLink } from './hooks/useCaretSourceLink';
 import { useThemePreference } from './hooks/useTheme';
+import { resolveJoinGroupAliases } from './lib/join-group-aliases';
 import { applyAliasResolution } from './lib/alias-resolver';
 import {
   decodeSharePayload,
@@ -116,7 +117,9 @@ export default function App() {
   // どの実テーブルかはテーブルラベル（users（u1））が併記するので情報は失われない
   const displayQuery = useMemo(
     () =>
-      parsed ? applyAliasResolution(parsed, resolveAliases, { keepSelfJoinAliases: true }) : null,
+      parsed
+        ? applyAliasResolution(resolveAliases ? resolveJoinGroupAliases(parsed) : parsed, resolveAliases, { keepSelfJoinAliases: true })
+        : null,
     [parsed, resolveAliases],
   );
 

@@ -348,11 +348,35 @@ WHERE t.total > 1000`,
     },
   },
   {
-    name: '括弧でまとめた JOIN は未対応と伝える（table_1 という架空のテーブルにしない）',
-    category: 'error',
-    sql: 'SELECT a.x FROM a LEFT JOIN (b JOIN c ON c.id = b.cid) ON b.aid = a.id',
-    expectSuccess: false,
-    errorContains: '括弧でまとめた JOIN',
+    name: '結合の右側を括弧でまとめた JOIN は、まとまりを 1 つの表として持つ（table_1 という架空のテーブルにしない）',
+    category: 'oracle',
+    sql: 'SELECT a.id, x.k FROM a LEFT JOIN (b x JOIN c ON x.id = c.bid) ON a.id = x.aid',
+    expectSuccess: true,
+    assert: (q) => {
+      const group = q.tables[1];
+      if (q.tables.length !== 2 || group?.displayName !== '(x JOIN c)') throw new Error(`tables: ${q.tables.map((t) => t.displayName).join()}`);
+      if (group.joinGroupNames?.join() !== 'x,c') throw new Error(`names: ${group.joinGroupNames?.join()}`);
+      if (group.derivedQuery?.tables.map((t) => t.table).join() !== 'b,c') throw new Error('members');
+      if (q.joins[0]?.type !== 'LEFT JOIN' || group.derivedQuery.joins[0]?.type !== 'INNER JOIN') throw new Error('types');
+    },
+  },
+  {
+    name: '括弧を書かずに ON を続けた JOIN も、同じまとまりとして読む',
+    category: 'oracle',
+    sql: 'SELECT a.id FROM a LEFT JOIN b JOIN c ON b.id = c.bid ON a.id = b.aid',
+    expectSuccess: true,
+    assert: (q) => {
+      if (q.tables[1]?.displayName !== '(b JOIN c)' || q.joins[0]?.condition !== 'a.id = b.aid') throw new Error(`${q.tables[1]?.displayName} ${q.joins[0]?.condition}`);
+    },
+  },
+  {
+    name: 'FROM 句全体と左端を括弧で囲んだ JOIN は、括弧の無い JOIN と同じに読む',
+    category: 'oracle',
+    sql: 'SELECT a.id FROM ((a JOIN b ON b.aid = a.id) LEFT JOIN c ON c.bid = b.id)',
+    expectSuccess: true,
+    assert: (q) => {
+      if (q.tables.map((t) => t.table).join() !== 'a,b,c' || q.joins.map((j) => j.type).join() !== 'INNER JOIN,LEFT JOIN') throw new Error('joins');
+    },
   },
   {
     name: '集合演算の右側だけを括弧で囲んでも、右側のブランチを落とさない',

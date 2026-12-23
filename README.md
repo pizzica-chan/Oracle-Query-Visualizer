@@ -135,6 +135,7 @@ npm run check:oracle  # テストで「Oracle で書ける」とした SQL と�
 ### SQL 構文（主要）
 
 - JOIN: INNER / LEFT / RIGHT / FULL / CROSS、**NATURAL JOIN**、**JOIN USING**、カンマ結合（暗黙結合）、**旧式外部結合 `(+)`**
+- 括弧でまとめた JOIN（`a LEFT JOIN (b JOIN c ON …) ON …`、括弧を書かずに ON を続けた `a LEFT JOIN b JOIN c ON … ON …`）。まとまりを 1 つの表 `(b JOIN c)` として図と説明に出し、中の結合は「サブクエリ」の欄に表示します
 - **WITH（副問合せファクタリング）** — 定義の解析と FROM 参照の紐付け、作用説明での表示
 - WHERE / HAVING: 比較、IN、BETWEEN、LIKE、IS NULL、EXISTS、NOT、AND / OR（AND を OR より先に結び付ける Oracle の優先順位で解析）
 - 集約関数の `DISTINCT`（`SUM(DISTINCT x)` など）、`VARIANCE`、UPDATE の `SET 列 = DEFAULT`
@@ -155,7 +156,6 @@ npm run check:oracle  # テストで「Oracle で書ける」とした SQL と�
 
 - INSERT / MERGE / DDL / PL/SQL ブロックなど、SELECT / UPDATE / DELETE 以外
 - 複数文（`;` 区切りで 2 文以上）— 1 文目だけ解析して残りを黙って捨てないよう、エラーにします
-- 括弧でまとめた JOIN（`a LEFT JOIN (b JOIN c ON …) ON …`）— SQL パーサーが一部のテーブルを読み飛ばすため、エラーにします
 - 集合演算の順を変える括弧（`SELECT … MINUS (SELECT … UNION SELECT …)`）— SQL パーサーが読めないため、エラーにします。外しても結果の変わらない括弧は外して読みます
 - PIVOT / UNPIVOT、`GROUP BY GROUPING SETS`、MODEL 句、MATCH_RECOGNIZE、`CROSS APPLY` / `OUTER APPLY`、XMLTABLE / JSON_TABLE、FROM 句の `TABLE(…)`
 - 再帰的な WITH の `SEARCH` 句と `CYCLE` 句、UPDATE / DELETE の `RETURNING … INTO`

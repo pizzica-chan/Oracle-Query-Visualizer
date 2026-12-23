@@ -51,6 +51,7 @@ export const SYNTAX_SAMPLES: readonly SyntaxSample[] = [
   { name: 'EXCEPT（23ai）', sql: 'SELECT a FROM t1 EXCEPT SELECT a FROM o' },
   { name: 'INTERSECT', sql: 'SELECT a FROM t1 INTERSECT SELECT a FROM o' },
   { name: 'MINUS ALL と INTERSECT ALL と EXCEPT ALL', sql: 'SELECT a FROM t1 MINUS ALL SELECT a FROM o INTERSECT ALL SELECT a FROM p EXCEPT ALL SELECT b FROM p' },
+  { name: '括弧で囲んだ結合', sql: 'SELECT * FROM t1 JOIN (o JOIN p ON p.a = o.a) ON o.a = t1.a' },
   { name: '集合演算の右側の括弧', sql: 'SELECT a FROM t1 UNION (SELECT a FROM o MINUS SELECT a FROM p)' },
   { name: '集合演算の右側だけの括弧と行数の制限', sql: 'SELECT a FROM t1 UNION ALL (SELECT a FROM o ORDER BY a FETCH FIRST 1 ROWS ONLY)' },
   { name: '括弧で囲んだ SELECT の後ろの ORDER BY と FETCH FIRST', sql: '(SELECT a FROM t1) ORDER BY a FETCH FIRST ROW ONLY' },

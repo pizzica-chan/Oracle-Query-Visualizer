@@ -1,4 +1,5 @@
 import { findKeywordForms, formatKeywordText } from './keyword-forms';
+import { findJoinGroups } from './join-group-scan';
 import {
   createTrailingTriviaTrimmer,
   isLineCommentStart,
@@ -118,6 +119,8 @@ export interface PreprocessResult {
    * 1 組を残して外しても結果の行は変わらないので、作用説明には出さない
    */
   redundantSetOperationParens: SourceSpan[];
+  /** 結合を囲む括弧のうち、無くても同じ意味になるので空白にしたもの（元 SQL の座標）。作用説明には出さない */
+  redundantJoinParens: SourceSpan[];
   /** 取り除いた、SET の項目の左辺のスキーマ名（`SET s.o.v = 1` の s）。parser.ts が SET の項目に戻す */
   setColumnSchemas: SetColumnSchema[];
   naturalJoinStarts: number[];
@@ -1897,6 +1900,31 @@ function normalizeSetOperationParens(state: ProcessState): SourceSpan[] {
 
 // ---------------------------------------------------------------------------
 
+/** 結合のまとまりを読み替えた派生テーブルの別名。画面には出さない（parser.ts が結合のまとまりとして読む） */
+export const JOIN_GROUP_ALIAS_RE = /^__join_group_\d+__$/;
+
+/**
+ * 結合の右側に書いた結合のまとまり（`a LEFT JOIN (b JOIN c ON …) ON …`）を、派生テーブル `(SELECT * FROM b JOIN c ON …)` に
+ * 読み替える。SQL パーサーは、括弧の中を読み飛ばすか、読めない。
+ * まとまりの結合を先に求めるので、結合の相手としては派生テーブルと同じ。無くても意味の変わらない括弧は空白にする
+ */
+function rewriteJoinGroups(state: ProcessState): SourceSpan[] {
+  const redundant: SourceSpan[] = [];
+  const edits = findJoinGroups(state.sql).flatMap(({ open, close, redundant: removable }, index): (SourceSpan & { text: string | null })[] => {
+    if (!removable) return [{ ...open, text: '(SELECT * FROM ' }, { ...close, text: `) AS __join_group_${index}__ ` }];
+    redundant.push(...[open, close].map(({ start, end }) => originalSpanForProcessedRange(state, start, end)));
+    return [open, close].map((span) => ({ ...span, text: null }));
+  });
+  // 後ろから書き換える。同じ位置に差し込むものは、並び順のまま、置き換える所の前に置く
+  const ordered = edits.map((edit, order) => ({ ...edit, order }));
+  ordered.sort((a, b) => b.start - a.start || b.end - a.end || b.order - a.order);
+  for (const { start, end, text } of ordered) {
+    if (text === null) blankOut(state, start, end);
+    else spliceProcessed(state, start, end, text);
+  }
+  return redundant;
+}
+
 export function preprocessSqlForParser(sql: string): PreprocessResult {
   const state = initState(sql);
   const naturalJoinStarts: number[] = [];
@@ -1936,6 +1964,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
   expandMultiColumnUpdateSet(state);
   insertOmittedDeleteFrom(state);
   quoteUpdateSetDefault(state);
+  const redundantJoinParens = rewriteJoinGroups(state);
 
   applyRegexReplacementsInCode(state, [
     {
@@ -1973,6 +2002,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
     tableModifiers,
     orderSiblingsSpans,
     redundantSetOperationParens,
+    redundantJoinParens,
     setColumnSchemas,
     processedToOriginal: state.processedToOriginal,
     blankedSpans: state.blankedSpans,

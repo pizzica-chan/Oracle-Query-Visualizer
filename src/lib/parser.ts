@@ -19,10 +19,12 @@ import {
   type ExprPiece,
   type ExprText,
 } from './expr-text';
+import { expandJoinGroups, joinGroupLabel } from './join-group';
 import { NO_JOIN_CONDITION, formatJoinConditionExpr } from './join-condition';
 import { fixLogicalOperatorPrecedence, splitMergedArguments } from './logical-precedence';
 import { displayIdentifier, findQualifierReferences, findUnclosedLiteral, isWordChar, maskLiteralsAndComments, readBalancedParenEnd } from './sql-lex';
 import {
+  JOIN_GROUP_ALIAS_RE,
   extendParsedQuerySpansOverOuterJoinMarks,
   maskNonCode,
   preprocessSqlForParser,
@@ -1543,6 +1545,19 @@ function buildTableRef(entry: any, index: number): TableRef {
     const name = givenAlias ?? `派生テーブル${index + 1}`;
     const derivedQuery = buildNestedSelect(entry.expr.ast);
     const span = toSourceSpan(entry.expr?.loc) ?? derivedQuery.sourceSpan;
+    if (givenAlias && JOIN_GROUP_ALIAS_RE.test(givenAlias)) {
+      const label = joinGroupLabel(derivedQuery, (table) => table.alias ?? formatTableName(table.schema, table.table));
+      const groupSpan = sourceSpan ?? derivedTableSourceSpan(span, givenAlias);
+      return {
+        id: nextId('tbl'),
+        table: label,
+        displayName: label,
+        isDerived: true,
+        joinGroupNames: derivedQuery.tables.flatMap((table) => table.joinGroupNames ?? [table.alias ?? table.table]),
+        derivedQuery: { ...derivedQuery, sourceSpan: groupSpan },
+        sourceSpan: groupSpan,
+      };
+    }
     return {
       id: nextId('tbl'),
       table: name,
@@ -1785,10 +1800,12 @@ function tableIndexOfExpression(expression: ExprText, tables: TableRef[]): numbe
   if (ref.schema === undefined ? before.trim() !== '' : !LEADING_SCHEMA_RE.test(before)) return -1;
   const qualifier = ref.name.toUpperCase();
   const schema = ref.schema?.toUpperCase();
-  return tables.findIndex(
-    (table) =>
-      tableQualifierKey(table) === qualifier &&
-      (schema === undefined || (!table.alias && (table.schema ?? '').toUpperCase() === schema)),
+  return tables.findIndex((entry) =>
+    expandJoinGroups([entry]).some(
+      (table) =>
+        tableQualifierKey(table) === qualifier &&
+        (schema === undefined || (!table.alias && (table.schema ?? '').toUpperCase() === schema)),
+    ),
   );
 }
 

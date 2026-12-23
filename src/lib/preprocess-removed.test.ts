@@ -23,6 +23,7 @@ function recordedSpans(pre: PreprocessResult): SourceSpan[] {
     ...pre.windowParts.flatMap((w) => w.sourceSpans),
     // 結果の行を変えない括弧なので、作用説明には出さない
     ...pre.redundantSetOperationParens,
+    ...pre.redundantJoinParens,
     // SET の項目に戻し、作用説明にも schema.table.column と出す
     ...pre.setColumnSchemas.map((s) => s.sourceSpan),
   ];
