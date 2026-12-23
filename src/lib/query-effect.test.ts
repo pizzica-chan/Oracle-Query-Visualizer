@@ -449,6 +449,23 @@ WHERE a.id = b.a_id(+)
       expect(lineTexts(scope).some((l) => l.includes('INNER JOIN'))).toBe(false);
     });
 
+    // 内部結合の相手や、ON の手前の表を、必須に戻していた
+    it.each([
+      ['カンマで続けた表', 'SELECT * FROM a LEFT JOIN b ON b.a_id = a.id, c', ['a', 'c'], ['b']],
+      ['ON が任意の表を読まない INNER JOIN', 'SELECT * FROM a LEFT JOIN b ON b.a_id = a.id JOIN c ON c.k = 1', ['a', 'c'], ['b']],
+      ['NULL でも成り立つ ON', 'SELECT * FROM a LEFT JOIN b ON b.a_id = a.id JOIN c ON c.k = NVL(b.k, 0)', ['a', 'c'], ['b']],
+      ['INNER JOIN のあとの RIGHT JOIN', 'SELECT * FROM a LEFT JOIN b ON b.a_id = a.id RIGHT JOIN c ON c.k = 1', ['c'], ['a', 'b']],
+      ['NULL の行を除く ON', 'SELECT * FROM a LEFT JOIN b ON b.a_id = a.id JOIN c ON c.b_id = b.id', ['a', 'b', 'c'], []],
+      ['FULL JOIN のあとの INNER JOIN', 'SELECT * FROM a FULL JOIN b ON b.a_id = a.id JOIN c ON c.k = 1', ['c'], ['a', 'b']],
+      ['片側の行だけを除く FULL JOIN', 'SELECT * FROM a FULL JOIN b ON b.a_id = a.id JOIN c ON c.a_id = a.id', ['a', 'c'], ['b']],
+    ])('前の外部結合で任意になった表を、あとの内部結合で必須に戻さない: %s', (_name, sql, requiredNames, optionalNames) => {
+      const result = parseOracleQuery(sql);
+      if (!result.success) throw new Error(result.error.message);
+      const { required, optional } = classifyTablePresenceRequirement(result.query);
+      expect(required.map((t) => t.table)).toEqual(requiredNames);
+      expect(optional.map((t) => t.table)).toEqual(optionalNames);
+    });
+
     it('実質 INNER JOIN でない LEFT JOIN は任意テーブルに含める', () => {
       const result = parseOracleQuery(`
         SELECT * FROM table_a a
@@ -1483,5 +1500,27 @@ describe('SQL の書き方での説明', () => {
     if (!parsed.success) throw new Error(parsed.error.message);
     const texts = buildQueryEffect(parsed.query, 'sql').sections.flatMap((s) => s.lines ?? []).map((l) => l.text);
     expect(texts).toContain('ORDER SIBLINGS BY e.name');
+  });
+});
+
+describe('GROUP BY の無い HAVING と NATURAL JOIN', () => {
+  const effectOf = (sql: string) => {
+    const result = parseOracleQuery(sql);
+    if (!result.success) throw new Error(result.error.message);
+    return buildQueryEffect(result.query, 'japanese');
+  };
+
+  it.each([
+    ['HAVING だけに集約関数がある', 'SELECT 1 FROM t HAVING COUNT(*) > 1'],
+    ['集約関数が無い', 'SELECT 1 FROM t HAVING 1 = 1'],
+  ])('全体を 1 グループとして説明し、HAVING の条件を出す: %s', (_name, sql) => {
+    const effect = effectOf(sql);
+    expect(effect.summary).toContain('全体集約');
+    expect(JSON.stringify(effect.sections)).toContain('全体を1グループとして計算');
+    expect(effect.sections.some((s) => s.title?.includes('HAVING 条件'))).toBe(true);
+  });
+
+  it('NATURAL JOIN は、何が等しい行を結ぶかを書く', () => {
+    expect(JSON.stringify(effectOf('SELECT * FROM a NATURAL JOIN b').sections)).toContain('同じ名前の列の値が等しい（NATURAL JOIN）');
   });
 });

@@ -237,6 +237,26 @@ describe('join-effective-inner', () => {
         expect(analysis?.reasons.some((r) => r.kind === 'inner_join')).toBe(false);
       });
 
+      it.each([
+        ['ON の列で分ける', 'b.a_id = a.id', 'GROUP BY a.id'],
+        ['ON の列のほかの列でも分ける', 'b.a_id = a.id', 'GROUP BY a.country, "A"."ID"'],
+        ['ON に相手の表の条件もある', 'b.a_id = a.id AND b.kind = 1 AND LOWER(b.name) = a.id', 'GROUP BY a.id'],
+      ])('HAVING の集約を根拠にする: %s', (_name, on, groupBy) => {
+        const query = parseSql(`SELECT a.id FROM table_a a LEFT JOIN table_b b ON ${on} ${groupBy} HAVING SUM(b.q) > 1`);
+        expect(analyzeEffectiveInnerJoins(query)).toHaveLength(1);
+      });
+
+      it.each([
+        ['ON の列で分けないと、未結合の行と結合できた行が同じグループに入る', 'b.a_id = a.id', 'GROUP BY a.country'],
+        ['GROUP BY 1 の 1 は列の番号ではない', 'b.a_id = a.id', 'GROUP BY 1'],
+        ['ON の列の 1 つが GROUP BY に無い', 'b.a_id = a.id AND b.kind = a.kind', 'GROUP BY a.id'],
+        ['ON の列に表の名前が無い', 'a_id = a.id', 'GROUP BY a.id'],
+        ['ON に利用者のファンクションがある', 'b.a_id = a.id AND my_func(a.id) = 1', 'GROUP BY a.id'],
+      ])('HAVING の集約を根拠にしない: %s', (_name, on, groupBy) => {
+        const query = parseSql(`SELECT MAX(a.id) FROM table_a a LEFT JOIN table_b b ON ${on} ${groupBy} HAVING SUM(b.q) > 1`);
+        expect(analyzeEffectiveInnerJoins(query)).toEqual([]);
+      });
+
       it('WHERE と HAVING の両方がある場合は両方の理由を持つ', () => {
         const query = parseSql(`
           SELECT a.id FROM table_a a
@@ -797,7 +817,7 @@ describe('表の参照の見つけ方（日本語の名前・引用符の要る�
 
   it('HAVING を除く正規化では、HAVING で実質 INNER JOIN になった結合を経由して前の結合を正規化しない', () => {
     const query = parseSql(
-      'SELECT a.id FROM table_a a LEFT JOIN table_b b ON b.a_id = a.id LEFT JOIN table_c c ON c.b_id = b.id GROUP BY a.id HAVING SUM(c.v) > 0',
+      'SELECT a.id FROM table_a a LEFT JOIN table_b b ON b.a_id = a.id LEFT JOIN table_c c ON c.b_id = b.id GROUP BY a.id, b.id HAVING SUM(c.v) > 0',
     );
     expect(normalizeEffectiveInnerJoins(query).joins.map((j) => j.type)).toEqual(['INNER JOIN', 'INNER JOIN']);
     expect(normalizeEffectiveInnerJoins(query, { ignoreHavingReasons: true }).joins.map((j) => j.type)).toEqual([

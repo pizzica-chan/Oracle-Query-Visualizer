@@ -170,6 +170,9 @@ function nullableSideTables(join: JoinEdge, tables: TableRef[]): TableRef[] {
 }
 
 function tableDisplayLabel(table: TableRef): string {
+  if (table.cteName) {
+    return table.alias && table.alias !== table.cteName ? `${table.cteName}（CTE、${table.alias}）` : `${table.cteName}（CTE）`;
+  }
   if (table.isDerived) {
     if (/派生テーブル/.test(table.displayName)) return table.displayName;
     return `${table.displayName}（派生テーブル）`;
@@ -455,21 +458,85 @@ function hasSubtotalGrouping(query: ParsedQuery): boolean {
   return query.groupBy.some((fragment) => /^\s*(?:ROLLUP|CUBE|GROUPING\s+SETS)\s*\(/i.test(fragment.text));
 }
 
+/** ON の式に列と一緒に書ける語。これ以外の語は、表の名前を付けていない列かもしれない */
+const CONDITION_WORDS = new Set(['and', 'or', 'not', 'is', 'null', 'in', 'between', 'like', 'escape', 'true', 'false', 'unknown']);
+
+/** 列の名前（引用符を外して小文字にしたもの） */
+function normalizedName(name: string): string {
+  return name.replace(/"/g, '').toLowerCase();
+}
+
+/**
+ * 式が読む列を「表.列」の形で返す。表の名前を付けていない列や、サブクエリ、値の決まり方が分からない関数を含み、
+ * どの列で値が決まるかを言い切れないときは null
+ */
+function qualifiedColumnsOf(expr: ExprText): string[] | null {
+  const masked = maskLiteralsAndComments(expr.text);
+  const columns: string[] = [];
+  let rest = '';
+  let pos = 0;
+  for (const ref of expr.refs) {
+    const column = /^\s*\.\s*("(?:[^"]|"")*"|[\w$#\u0080-\uFFFF]+)/u.exec(masked.slice(ref.end));
+    if (!column) return null;
+    columns.push(`${ref.name.toLowerCase()}.${normalizedName(column[1]!)}`);
+    // `sch.t.c` の sch は、記録した参照では範囲の外に残るので、名前の前の「sch.」も除く
+    rest += `${masked.slice(pos, ref.start).replace(/(?:"(?:[^"]|"")*"|[\w$#\u0080-\uFFFF]+)\s*\.\s*$/u, '')} `;
+    pos = ref.end + column[0].length;
+  }
+  rest += masked.slice(pos);
+  if (rest.includes('"')) return null;
+  for (const match of rest.matchAll(/([\w$#\u0080-\uFFFF]+)\s*(\()?/gu)) {
+    const word = match[1]!.toLowerCase();
+    if (/^\d/.test(word) || CONDITION_WORDS.has(word)) continue;
+    if (!match[2] || !NULL_PROPAGATING_FUNCTIONS.has(word)) return null;
+  }
+  return columns;
+}
+
+/** GROUP BY に書いた「表.列」 */
+function groupedColumns(query: ParsedQuery): Set<string> {
+  const grouped = new Set<string>();
+  for (const { text } of query.groupBy) {
+    const column = /^\s*(?:(?:"(?:[^"]|"")*"|[\w$#\u0080-\uFFFF]+)\s*\.\s*)?("(?:[^"]|"")*"|[\w$#\u0080-\uFFFF]+)\s*\.\s*("(?:[^"]|"")*"|[\w$#\u0080-\uFFFF]+)\s*$/u.exec(text);
+    if (column) grouped.add(`${normalizedName(column[1]!)}.${normalizedName(column[2]!)}`);
+  }
+  return grouped;
+}
+
+/**
+ * 同じグループの行は、相手が見つかった行だけか、見つからなかった行だけになるか。
+ * ON が読む列のうち、NULL で埋まらない側の列がすべて GROUP BY にあれば、同じグループの行は、相手が見つかるかどうかも同じになる。
+ * `ON o.user_id = u.id GROUP BY u.id` はなる。`GROUP BY u.country` は、注文のある人と無い人が同じグループに入るので、ならない
+ */
+function groupsSeparateUnmatchedRows(query: ParsedQuery, join: JoinEdge, nullableTables: TableRef[]): boolean {
+  if (query.groupBy.length === 0 || hasSubtotalGrouping(query)) return false;
+  const nullable = new Set(
+    nullableTables.flatMap((table) => tableReferenceIdentifiers(table, query.tables)).map((id) => id.toLowerCase()),
+  );
+  const grouped = groupedColumns(query);
+  const check = (node: ConditionNode): boolean => {
+    if (node.nestedQuery) return false;
+    if (node.children?.length) return node.children.every(check);
+    const columns = qualifiedColumnsOf(nodeExpr(node, 'label')!);
+    return columns !== null && columns.every((column) => nullable.has(column.slice(0, column.lastIndexOf('.'))) || grouped.has(column));
+  };
+  const root = join.layoutConditionRoot ?? join.conditionRoot;
+  return root !== undefined && check(root);
+}
+
 /**
  * HAVING の葉が、未結合の行のグループを除く根拠になるか。
  *
  * 集約はグループの行をまとめた値なので、次のときは根拠にしない。
  * - NULL だけのグループでも NULL を返さない集約を含む（`HAVING COUNT(o.id) = 0` は未結合の行だけを残す）
- * - GROUP BY が無い、または ROLLUP / CUBE を使う。未結合の行と結合できた行が同じグループ（小計の行を含む）に入る
- *
- * `GROUP BY u.id HAVING SUM(o.x) > 0` は、u.id が一意なら未結合の u の行だけのグループができ、
- * SUM が NULL になり、HAVING で除かれる。GROUP BY の列が一意かは SQL だけでは分からないので、ここは一意とみなしている
+ * - 未結合の行と結合できた行が、同じグループ（ROLLUP / CUBE の小計の行を含む）に入ることがある。
+ *   未結合の行も COUNT(*) などの集計に入ったまま残る
  */
-function isGroupLevelNullRejecting(leaf: NullRejectingLeaf, query: ParsedQuery): boolean {
+function isGroupLevelNullRejecting(leaf: NullRejectingLeaf, groupsSeparate: boolean): boolean {
   const text = maskExprLiterals(leaf.node.label);
   if (!AGGREGATE_CALL_RE.test(text)) return true;
   if (NON_NULL_AGGREGATE_CALL_RE.test(text)) return false;
-  return query.groupBy.length > 0 && !hasSubtotalGrouping(query);
+  return groupsSeparate;
 }
 
 function collectConditionReasons(
@@ -477,10 +544,11 @@ function collectConditionReasons(
   kind: 'where' | 'having',
   identifiers: string[],
   joinDerivedIds: Set<string>,
+  groupsSeparate = false,
 ): EffectiveInnerReason[] {
   const prefix = kind === 'where' ? 'WHERE' : 'HAVING';
   const leaves = collectNullRejectingLeaves(kind === 'where' ? query.where : query.having, identifiers, joinDerivedIds);
-  const usable = kind === 'having' ? leaves.filter((leaf) => isGroupLevelNullRejecting(leaf, query)) : leaves;
+  const usable = kind === 'having' ? leaves.filter((leaf) => isGroupLevelNullRejecting(leaf, groupsSeparate)) : leaves;
   return usable.map((leaf) => ({
     kind,
     label: `${prefix}: ${leafReasonText(leaf)}`,
@@ -542,15 +610,20 @@ function reasonsForNullableTable(
   joinDerivedIds: Set<string>,
   effectiveInnerJoinIds: ReadonlySet<string>,
   ignoreHavingReasons: boolean,
+  groupsSeparate: boolean,
 ): EffectiveInnerReason[] {
   const identifiers = tableReferenceIdentifiers(nullableTable, query.tables);
   if (identifiers.length === 0) return [];
 
-  return dedupeReasons([
+  const rowReasons = [
     ...findSubsequentInnerJoinReasons(query.joins, query.tables, joinIndex, identifiers, joinDerivedIds, effectiveInnerJoinIds),
     ...collectConditionReasons(query, 'where', identifiers, joinDerivedIds),
-    ...(ignoreHavingReasons ? [] : collectConditionReasons(query, 'having', identifiers, joinDerivedIds)),
-  ]);
+  ];
+  // 後続の結合か WHERE で未結合の行がもう除かれているなら、残るグループに未結合の行は無いので、HAVING も理由に並べる
+  const having = ignoreHavingReasons
+    ? []
+    : collectConditionReasons(query, 'having', identifiers, joinDerivedIds, groupsSeparate || rowReasons.length > 0);
+  return dedupeReasons([...rowReasons, ...having]);
 }
 
 export function analyzeEffectiveInnerJoins(
@@ -569,6 +642,7 @@ export function analyzeEffectiveInnerJoins(
     const sideTables = nullableSideTables(join, query.tables);
     if (sideTables.length === 0) continue;
 
+    const groupsSeparate = groupsSeparateUnmatchedRows(query, join, sideTables);
     const reasons: EffectiveInnerReason[] = [];
     const nullableTableIds: string[] = [];
 
@@ -580,6 +654,7 @@ export function analyzeEffectiveInnerJoins(
         joinDerivedIds,
         effectiveInnerJoinIds,
         options?.ignoreHavingReasons ?? false,
+        groupsSeparate,
       );
       if (tableReasons.length === 0) continue;
       nullableTableIds.push(nullableTable.id);
@@ -627,8 +702,10 @@ export function analyzeFullJoinNullRejection(query: ParsedQuery): Map<string, Fu
     if (join.type !== 'FULL JOIN') return;
     const targetIdx = tableIndexInFrom(query.tables, join.targetId);
     if (targetIdx < 0) return;
+    // FULL JOIN では、片側だけの行がどちらの側にもある。GROUP BY a.id の a.id が NULL のグループには、b だけの行と、
+    // a.id が NULL の a だけの行がどちらも入りうるので、HAVING の集約は根拠にしない
     const reasonsOf = (table: TableRef) =>
-      reasonsForNullableTable(query, joinIndex, table, joinDerivedIds, effectiveInnerJoinIds, false);
+      reasonsForNullableTable(query, joinIndex, table, joinDerivedIds, effectiveInnerJoinIds, false, false);
     const leftReasons = dedupeReasons(query.tables.slice(0, targetIdx).flatMap(reasonsOf));
     const rightReasons = reasonsOf(query.tables[targetIdx]!);
     result.set(join.id, {

@@ -1898,15 +1898,16 @@ function remapSqlFragment(map: number[], fragment: SqlFragment): SqlFragment {
 function remapConditionNode(
   map: number[],
   node: ConditionNode | undefined,
-  originalSql?: string,
+  originalSql: string | undefined,
+  remapped: Map<ParsedQuery, ParsedQuery>,
 ): ConditionNode | undefined {
   if (!node) return undefined;
   const sourceSpan = remapSourceSpan(map, node.sourceSpan);
   const children = node.children
-    ?.map((child) => remapConditionNode(map, child, originalSql))
+    ?.map((child) => remapConditionNode(map, child, originalSql, remapped))
     .filter((child): child is ConditionNode => Boolean(child));
   const nestedQuery = node.nestedQuery
-    ? remapParsedQuerySpans(map, node.nestedQuery, originalSql)
+    ? remapParsedQuerySpans(map, node.nestedQuery, originalSql, remapped)
     : undefined;
   return {
     ...node,
@@ -1981,8 +1982,11 @@ export function remapParsedQuerySpans(
   map: number[],
   query: ParsedQuery,
   originalSql?: string,
+  remapped = new Map<ParsedQuery, ParsedQuery>(),
 ): ParsedQuery {
-  return {
+  const known = remapped.get(query);
+  if (known) return known;
+  const result: ParsedQuery = {
     ...query,
     // SELECT 自体の範囲は、その SELECT の階層問い合わせや行制限句を含むので切らない
     sourceSpan: remapSourceSpan(map, query.sourceSpan, false),
@@ -1996,14 +2000,14 @@ export function remapParsedQuerySpans(
       ...table,
       sourceSpan: remapSourceSpan(map, table.sourceSpan),
       derivedQuery: table.derivedQuery
-        ? remapParsedQuerySpans(map, table.derivedQuery, originalSql)
+        ? remapParsedQuerySpans(map, table.derivedQuery, originalSql, remapped)
         : undefined,
     })),
     joins: query.joins.map((join) => ({
       ...join,
       sourceSpan: remapSourceSpan(map, join.sourceSpan),
-      conditionRoot: remapConditionNode(map, join.conditionRoot, originalSql),
-      layoutConditionRoot: remapConditionNode(map, join.layoutConditionRoot, originalSql),
+      conditionRoot: remapConditionNode(map, join.conditionRoot, originalSql, remapped),
+      layoutConditionRoot: remapConditionNode(map, join.layoutConditionRoot, originalSql, remapped),
     })),
     columns: query.columns.map((col) => {
       let sourceSpan = remapSourceSpan(map, col.sourceSpan);
@@ -2012,22 +2016,24 @@ export function remapParsedQuerySpans(
       }
       return { ...col, sourceSpan };
     }),
-    where: remapConditionNode(map, query.where, originalSql),
-    having: remapConditionNode(map, query.having, originalSql),
+    where: remapConditionNode(map, query.where, originalSql, remapped),
+    having: remapConditionNode(map, query.having, originalSql, remapped),
     groupBy: query.groupBy.map((g) => remapSqlFragment(map, g)),
     orderBy: query.orderBy.map((o) => remapSqlFragment(map, o)),
     ctes: query.ctes?.map((cte) => ({
       ...cte,
       sourceSpan: remapSourceSpan(map, cte.sourceSpan),
-      query: remapParsedQuerySpans(map, cte.query, originalSql),
+      query: remapParsedQuerySpans(map, cte.query, originalSql, remapped),
     })),
     unionBranches: query.unionBranches?.map((branch) => ({
       ...branch,
       sourceSpan: remapSourceSpan(map, branch.sourceSpan, false),
-      query: remapParsedQuerySpans(map, branch.query, originalSql),
+      query: remapParsedQuerySpans(map, branch.query, originalSql, remapped),
     })),
-    embeddedSubqueries: query.embeddedSubqueries?.map((sub) => remapParsedQuerySpans(map, sub, originalSql)),
+    embeddedSubqueries: query.embeddedSubqueries?.map((sub) => remapParsedQuerySpans(map, sub, originalSql, remapped)),
   };
+  remapped.set(query, result);
+  return result;
 }
 
 /**

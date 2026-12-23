@@ -112,6 +112,14 @@ function hasGroupingAggregate(col: SelectColumn): boolean {
 }
 
 
+/**
+ * GROUP BY が無くても、全体を 1 グループにまとめるか。SELECT の列に集約関数があるときと、HAVING を書いたとき
+ * （GROUP BY の無い HAVING は、全体の 1 グループを残すかどうかを決める）
+ */
+function groupsWholeResult(query: ParsedQuery): boolean {
+  return query.groupBy.length === 0 && (query.having !== undefined || query.columns.some(hasGroupingAggregate));
+}
+
 function columnLabel(col: SelectColumn): string {
   return col.alias ?? col.expression;
 }
@@ -266,7 +274,6 @@ function groupByPositionNote(query: ParsedQuery): string {
 function describeAggregateLinesJapanese(query: ParsedQuery): EffectLine[] {
   if (query.statementType !== 'SELECT') return [];
 
-  const aggregateCols = query.columns.filter(hasGroupingAggregate);
   const countDistinctCols = query.columns.filter((c) => COUNT_DISTINCT_PATTERN.test(c.expression));
   const lines: EffectLine[] = [];
 
@@ -291,8 +298,9 @@ function describeAggregateLinesJapanese(query: ParsedQuery): EffectLine[] {
         sourceSpan: g.sourceSpan,
       });
     }
-  } else if (aggregateCols.length > 0) {
-    lines.push({ text: '集約関数のみ — 全体を1グループとして計算（結果は最大1行）' });
+  } else if (groupsWholeResult(query)) {
+    const reason = query.columns.some(hasGroupingAggregate) ? '集約関数のみ' : 'GROUP BY の無い HAVING';
+    lines.push({ text: `${reason} — 全体を1グループとして計算（結果は最大1行）` });
   }
 
   for (const col of countDistinctCols) {
@@ -428,9 +436,13 @@ function derivedTableLabelAlreadyPresent(name: string): boolean {
   return /派生テーブル/.test(name);
 }
 
+/** WITH の名前を読む表の書き方。別名を付けたときは「c（CTE、x）」。書かないと、同じ CTE を 2 回読む結合で見分けられない */
+function cteLabel(table: TableRef): string {
+  return table.alias && table.alias !== table.cteName ? `${table.cteName}（CTE、${table.alias}）` : `${table.cteName}（CTE）`;
+}
+
 function tablePrimaryName(table: TableRef): string {
-  // WITH で定義した CTE も、解析結果では派生テーブル（isDerived）として持つ。ほかの欄と同じく「r（CTE）」と書き、派生テーブルと書かない
-  if (table.displayName.includes('（CTE）')) return table.displayName;
+  if (table.cteName) return cteLabel(table);
   if (table.isDerived) {
     const base = table.alias || table.table;
     return derivedTableLabelAlreadyPresent(base) ? base : `${base}（派生テーブル）`;
@@ -573,7 +585,7 @@ function scopeTableLabel(table: TableRef): string {
 }
 
 function tableLabel(table: TableRef): string {
-  if (table.displayName.includes('（CTE）')) return table.displayName;
+  if (table.cteName) return cteLabel(table);
   if (table.isDerived) {
     return derivedTableLabelAlreadyPresent(table.displayName)
       ? table.displayName
@@ -614,134 +626,38 @@ function tableIndexInFrom(query: ParsedQuery, tableId: string): number {
   return query.tables.findIndex((t) => t.id === tableId);
 }
 
-function markRightJoinLeftSideOptional(
-  query: ParsedQuery,
-  join: JoinEdge,
-  requiredIds: Set<string>,
-  optionalIds: Set<string>,
-): void {
-  const targetIdx = tableIndexInFrom(query, join.targetId);
-  if (targetIdx < 0) return;
-
-  for (const table of query.tables) {
-    if (tableIndexInFrom(query, table.id) >= targetIdx) continue;
-    optionalIds.add(table.id);
-    requiredIds.delete(table.id);
-  }
-}
-
 /**
- * 必須テーブルから INNER / LEFT JOIN 経由の上流を辿る。
- * RIGHT JOIN 実質 INNER 時の seed 復元専用 — ON が中間表を経由する場合に b 等を落とさない。
+ * 結果の行に必ずレコードがある表（必須）と、相手が無くて NULL で埋まることがある表（任意）に分ける。
+ *
+ * FROM 句は左から順に結合するので、結合の順に、NULL で埋まりうる表を集める。
+ * - LEFT JOIN は右の表が、RIGHT JOIN はそれより左の表すべてが、FULL JOIN はその両方が、NULL で埋まりうる。
+ *   FULL JOIN は、WHERE などが片側の NULL の行を除くなら、その側の行は必ずある（analyzeFullJoinNullRejection）
+ * - 内部結合は、前の結合で NULL になりうる表を必須に戻さない（`a LEFT JOIN b ON …, c` の b は任意のまま）。
+ *   ON や WHERE が NULL の行を除くときは、もとの外部結合を実質 INNER JOIN と判定している（join-effective-inner.ts）
  */
-function expandRequiredUpstreamTables(
-  query: ParsedQuery,
-  tableId: string,
-  visited = new Set<string>(),
-): Set<string> {
-  const upstream = new Set<string>();
-  if (visited.has(tableId)) return upstream;
-  visited.add(tableId);
-
-  for (const join of query.joins) {
-    if (join.targetId !== tableId) continue;
-    if (!isInnerLikeJoin(join) && join.type !== 'LEFT JOIN') continue;
-
-    const sourceIds = new Set<string>(resolveJoinLayoutSources(join, query.tables));
-    if (join.sourceId && join.sourceId !== tableId) {
-      sourceIds.add(join.sourceId);
-    }
-
-    for (const sourceId of sourceIds) {
-      if (sourceId === tableId) continue;
-      upstream.add(sourceId);
-      for (const nested of expandRequiredUpstreamTables(query, sourceId, visited)) {
-        upstream.add(nested);
-      }
-    }
-  }
-
-  return upstream;
-}
-
-/** JOIN 種別と実質 INNER から、結果行にレコードが必須か任意かを分類 */
 export function classifyTablePresenceRequirement(query: ParsedQuery): TablePresenceClassification {
   const effectiveInnerByJoin = effectiveInnerAnalysisByJoinId(query);
   const fullJoinRejection = analyzeFullJoinNullRejection(query);
-  const requiredIds = new Set<string>();
   const optionalIds = new Set<string>();
   const effectiveInnerTableIds = new Set<string>();
 
-  if (query.tables.length === 0) {
-    return { required: [], optional: [], effectiveInnerTableIds };
-  }
-
-  requiredIds.add(query.tables[0]!.id);
-
   for (const join of query.joins) {
     const analysis = effectiveInnerByJoin.get(join.id);
-    const effectiveInner = Boolean(analysis && analysis.reasons.length > 0);
-    const sourceIds = resolveJoinLayoutSources(join, query.tables);
-
-    if (isInnerLikeJoin(join)) {
-      requiredIds.add(join.targetId);
-      for (const id of sourceIds) requiredIds.add(id);
-      optionalIds.delete(join.targetId);
-    } else if (join.type === 'LEFT JOIN') {
-      if (effectiveInner) {
-        requiredIds.add(join.targetId);
-        optionalIds.delete(join.targetId);
-        effectiveInnerTableIds.add(join.targetId);
-      } else {
-        optionalIds.add(join.targetId);
-      }
-    } else if (join.type === 'RIGHT JOIN') {
-      requiredIds.add(join.targetId);
-      optionalIds.delete(join.targetId);
-      if (effectiveInner && analysis) {
-        const rejectedIds = analysis.nullableTableIds;
-        const seedIds = new Set<string>([...sourceIds, ...rejectedIds]);
-        for (const id of rejectedIds) {
-          effectiveInnerTableIds.add(id);
-        }
-        for (const id of seedIds) {
-          requiredIds.add(id);
-          optionalIds.delete(id);
-          for (const upstream of expandRequiredUpstreamTables(query, id)) {
-            requiredIds.add(upstream);
-            optionalIds.delete(upstream);
-          }
-        }
-      } else {
-        markRightJoinLeftSideOptional(query, join, requiredIds, optionalIds);
-      }
-    } else if (join.type === 'FULL JOIN') {
-      // FULL JOIN は、相手の無い行を両側とも残す。左側（結合先より前の表すべて）も結合先も、行が無いことがある。
-      // ただし WHERE などがその側の NULL の行を除くなら、その側の行は必ずある（analyzeFullJoinNullRejection）
-      const rejection = fullJoinRejection.get(join.id);
-      if (rejection?.rightRejected) {
-        requiredIds.add(join.targetId);
-        optionalIds.delete(join.targetId);
-      } else {
-        optionalIds.add(join.targetId);
-      }
-      if (!rejection?.leftRejected) {
-        const targetIdx = query.tables.findIndex((t) => t.id === join.targetId);
-        for (const table of query.tables.slice(0, Math.max(targetIdx, 0))) {
-          requiredIds.delete(table.id);
-          optionalIds.add(table.id);
-        }
-      }
-    } else if (join.type === 'CROSS JOIN') {
-      // ON / USING 付きは isInnerLikeJoin 側。ここは直積（ON なし）のみ
-      requiredIds.add(join.targetId);
+    if (analysis && analysis.reasons.length > 0) {
+      const nullableIds = join.type === 'LEFT JOIN' ? [join.targetId] : analysis.nullableTableIds;
+      for (const id of nullableIds) effectiveInnerTableIds.add(id);
+      continue;
+    }
+    const rejection = fullJoinRejection.get(join.id);
+    if (join.type === 'LEFT JOIN' || (join.type === 'FULL JOIN' && !rejection?.rightRejected)) optionalIds.add(join.targetId);
+    if (join.type === 'RIGHT JOIN' || (join.type === 'FULL JOIN' && !rejection?.leftRejected)) {
+      const targetIdx = tableIndexInFrom(query, join.targetId);
+      for (const table of query.tables.slice(0, Math.max(targetIdx, 0))) optionalIds.add(table.id);
     }
   }
 
-  for (const id of requiredIds) optionalIds.delete(id);
-
   return {
-    required: query.tables.filter((t) => requiredIds.has(t.id)),
+    required: query.tables.filter((t) => !optionalIds.has(t.id)),
     optional: query.tables.filter((t) => optionalIds.has(t.id)),
     effectiveInnerTableIds,
   };
@@ -791,6 +707,9 @@ function buildTablePresenceGroups(
   ];
 }
 
+/** NATURAL JOIN の結合条件。解析結果の condition は「NATURAL JOIN」で、何が等しい行を結ぶかが読み取れない */
+const NATURAL_CONDITION_LABEL = '同じ名前の列の値が等しい（NATURAL JOIN）';
+
 function describeJoinJapanese(
   join: JoinEdge,
   tables: TableRef[],
@@ -804,7 +723,7 @@ function describeJoinJapanese(
   // 文面は結合の意味で選ぶ。`LEFT JOIN（(+)）` や `NATURAL LEFT JOIN` のような装飾付き表示名で
   // 引くと JOIN_SCOPE に載らず汎用 JOIN 文へ落ち、「左側は残る」という外部結合の意味が消える
   const joinType = join.type;
-  const condition = join.condition;
+  const condition = join.isNatural ? NATURAL_CONDITION_LABEL : join.condition;
 
   if (join.type === 'FULL JOIN' && (fullJoinRejection?.leftRejected || fullJoinRejection?.rightRejected)) {
     return describeNullRejectedFullJoin(left, right, condition, fullJoinRejection);
@@ -812,7 +731,7 @@ function describeJoinJapanese(
 
   if (effectiveInner) {
     const preservedLabel = join.type === 'LEFT JOIN' ? left : right;
-    return formatEffectiveInnerJoinScopeLine(join, preservedLabel, effectiveInner.nullableTable, effectiveInner.reasons);
+    return formatEffectiveInnerJoinScopeLine({ ...join, condition }, preservedLabel, effectiveInner.nullableTable, effectiveInner.reasons);
   }
 
   // ON / USING の無い結合（CROSS JOIN とカンマ結合）は、すべての行の組み合わせを作る。
@@ -1343,20 +1262,19 @@ function describeScope(query: ParsedQuery, mode: QueryEffectMode): QueryEffectSe
   let presenceGroups: TablePresenceGroup[] | undefined;
   const effectiveInnerByJoin = effectiveInnerAnalysisByJoinId(query);
 
+  for (const cte of query.ctes ?? []) {
+    const columns = cte.columns ? `。列の名前は ${cte.columns.join(', ')}` : '';
+    lines.push({
+      text: `${cte.name}（CTE）— WITH で定義された一時結果セット${columns}${cte.unused ? '。この SQL のどこからも読まれていない' : ''}`,
+      sourceSpan: cte.sourceSpan,
+    });
+  }
   if (query.tables.length === 0) {
     // FROM の無い SELECT（`SELECT 1 + 1`）は、表を読まずに式の値を 1 行だけ返す
     lines.push({
       text: query.statementType === 'SELECT' ? 'FROM が無いので、表を読まずに式の値を 1 行だけ返す' : '対象テーブルが指定されていません',
     });
   } else {
-    if (query.ctes?.length) {
-      for (const cte of query.ctes) {
-        lines.push({
-          text: `${cte.name}（CTE）— WITH で定義された一時結果セット`,
-          sourceSpan: cte.sourceSpan,
-        });
-      }
-    }
     if (query.joins.length === 0) {
       lines.push({ text: `${scopeTableLabel(query.tables[0]!)} の行` });
     } else if (mode === 'japanese') {
@@ -1422,15 +1340,11 @@ function describeAggregation(query: ParsedQuery, mode: QueryEffectMode): QueryEf
   if (query.statementType !== 'SELECT') return [];
 
   const aggregateLines = describeAggregateLines(query, mode);
-  if (aggregateLines.length === 0 && query.groupBy.length === 0) return [];
+  if (query.groupBy.length === 0 && !groupsWholeResult(query)) return [];
 
-  const sections: QueryEffectSection[] = [
-    {
-      kind: 'aggregate',
-      title: '集約',
-      lines: aggregateLines,
-    },
-  ];
+  // SQL の形の説明では、HAVING だけを書くと、この節に書くものが無い
+  const sections: QueryEffectSection[] =
+    aggregateLines.length > 0 ? [{ kind: 'aggregate', title: '集約', lines: aggregateLines }] : [];
 
   const havingTitle =
     mode === 'japanese'
@@ -1542,8 +1456,7 @@ function buildSummary(query: ParsedQuery, meta: (typeof ACTION_LABELS)[ParsedQue
     query.statementType === 'SELECT' && query.groupBy.length > 0
       ? '（グループ集約後）'
       : query.statementType === 'SELECT' &&
-          query.groupBy.length === 0 &&
-          query.columns.some(hasGroupingAggregate)
+          groupsWholeResult(query)
         ? '（全体集約）'
         : '';
   const limit = formatLimitSummary(query);

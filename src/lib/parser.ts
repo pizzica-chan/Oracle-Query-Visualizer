@@ -880,24 +880,36 @@ function parseWithClause(withClauses: any[] | null | undefined): CteRef[] {
       innerAst?.type === 'select'
         ? buildNestedSelect(innerAst)
         : buildSelectParsed({ type: 'select', columns: ['*'], from: [] });
+    const columns = toArray<any>(entry.columns)
+      .map((column: any) => formatIdentifier(column?.column ?? column))
+      .filter(Boolean);
     return {
       name,
+      columns: columns.length > 0 ? columns : undefined,
       query,
       sourceSpan: toSourceSpan(entry.loc),
     };
   });
 }
 
+/** WITH の名前と表の名前が同じか。引用符なしの名前は、大文字小文字を区別しない */
+function isSameName(a: string, b: string): boolean {
+  return a.toUpperCase() === b.toUpperCase();
+}
+
 function attachCteDefinitions(tables: TableRef[], ctes: CteRef[]): TableRef[] {
   if (!ctes.length) return tables;
 
-  const byName = new Map(ctes.map((c) => [c.name, c]));
+  // 同じ名前の CTE があるときは、内側（後ろ）のものを読む
+  const innerFirst = [...ctes].reverse();
   return tables.map((table) => {
-    const cte = byName.get(table.table) ?? (table.alias ? byName.get(table.alias) : undefined);
+    // CTE を読むのは、schema を付けずに CTE の名前を書いた表だけ。別名が CTE の名前と同じ表（`FROM orders c`）は、実テーブル
+    const cte = table.schema ? undefined : innerFirst.find(({ name }) => isSameName(name, table.table));
     if (!cte) return table;
 
     return {
       ...table,
+      cteName: cte.name,
       isDerived: true,
       derivedQuery: cte.query,
       displayName: `${cte.name}（CTE）`,
@@ -943,6 +955,85 @@ function isRownumRef(node: any): boolean {
 /** ROWNUM <= n のような行数制限条件か */
 function isRownumComparison(node: any): boolean {
   return isRownumRef(node?.left) || isRownumRef(node?.right);
+}
+
+/**
+ * 内側のサブクエリやほかの CTE から読む CTE にも、その名前を持たせる。
+ * 持たせないと実テーブルに見え、WITH の中身も「サブクエリ」の欄に出ない。
+ * 中身（derivedQuery）は、同じ階層の表が持っていなければ、最初に読む 1 か所にだけ持たせる。
+ * すべてに持たせると、CTE が CTE を 2 回ずつ読む SQL で、木の大きさが段数に対して指数的に増える
+ */
+function labelNestedCteReferences(root: ParsedQuery): ParsedQuery {
+  interface CteScope {
+    cte: CteRef;
+    /** この CTE の本体から見える CTE。Oracle では自分も入る（本体で自分の名前を読むと再帰になる） */
+    visible: CteScope[];
+    attached: boolean;
+  }
+  const seen = new Set<ParsedQuery>();
+  const scopeOf = new Map<ParsedQuery, CteScope>();
+  const used = new Set<CteRef>();
+  /** 本体をたどっている途中の CTE。その中からの参照は再帰なので、中身を持たせると輪になる */
+  const active = new Set<CteScope>();
+
+  const visitCondition = (node: ConditionNode | undefined, scopes: CteScope[]): void => {
+    if (!node) return;
+    node.children?.forEach((child) => visitCondition(child, scopes));
+    if (node.nestedQuery) visit(node.nestedQuery, scopes);
+  };
+  const visit = (query: ParsedQuery, outer: CteScope[]): void => {
+    if (seen.has(query)) return;
+    seen.add(query);
+    let scopes = outer;
+    for (const cte of query.ctes ?? []) {
+      // UNION のブランチは、最上位と同じ CTE を持つ
+      let scope = scopeOf.get(cte.query);
+      if (!scope) {
+        scope = { cte, visible: scopes, attached: false };
+        scope.visible = [...scopes, scope];
+        scopeOf.set(cte.query, scope);
+      }
+      scopes = [...scopes, scope];
+    }
+    query.tables = query.tables.map((table) => {
+      if (table.schema) return table;
+      const scope = [...scopes].reverse().find(({ cte }) => isSameName(cte.name, table.table));
+      if (!scope || (table.isDerived && table.cteName !== scope.cte.name)) return table;
+      if (!active.has(scope)) used.add(scope.cte);
+      if (table.isDerived) {
+        scope.attached = true;
+        return table;
+      }
+      const attach = !scope.attached && !active.has(scope);
+      if (attach) scope.attached = true;
+      return { ...table, cteName: scope.cte.name, nestedCte: true, ...(attach ? { derivedQuery: scope.cte.query } : {}) };
+    });
+    for (const { derivedQuery } of query.tables) {
+      if (!derivedQuery) continue;
+      const scope = scopeOf.get(derivedQuery);
+      if (scope) visitBody(scope);
+      else visit(derivedQuery, scopes);
+    }
+    visitCondition(query.where, scopes);
+    visitCondition(query.having, scopes);
+    query.joins.forEach((join) => visitCondition(join.conditionRoot, scopes));
+    query.embeddedSubqueries?.forEach((sub) => visit(sub, scopes));
+    // ブランチから見える WITH は、ブランチが自分で持っている。`(WITH d … SELECT …) UNION SELECT … FROM d` の
+    // 最上位の WITH は、括弧の中の最初のブランチだけのもの
+    query.unionBranches?.forEach((branch) => visit(branch.query, outer));
+    query.ctes?.forEach((cte) => visitBody(scopeOf.get(cte.query)!));
+  };
+  const visitBody = (scope: CteScope): void => {
+    if (active.has(scope)) return;
+    active.add(scope);
+    visit(scope.cte.query, scope.visible);
+    active.delete(scope);
+  };
+  visit(root, []);
+  for (const { cte } of scopeOf.values()) {
+    if (!used.has(cte)) cte.unused = true;
+  }
+  return root;
 }
 
 type ConditionDraft = Omit<ConditionNode, 'label' | 'left' | 'right' | 'exprs'> & {
@@ -1063,7 +1154,9 @@ function parseConditionTree(node: any): ConditionNode | undefined {
 
       if (op === 'IN' || op === 'NOT IN') {
         const left = exprToText(node.left);
-        const subAst = extractSubquerySelectAst(node.right);
+        const listed = node.right?.type === 'expr_list' ? toArray<any>(node.right.value) : [];
+        // `a IN ((SELECT …), 5)` のように値と並べたサブクエリは、並びの中の値の 1 つ（下で値の並びとして読む）
+        const subAst = listed.length > 1 ? null : extractSubquerySelectAst(node.right);
         if (subAst) {
           return withConditionSpan(
             conditionNode({
@@ -2016,6 +2109,9 @@ function buildNestedSelect(ast: any): ParsedQuery {
 function parseSelectQuery(ast: any, rawSql: string): ParsedQuery {
   const ctes = parseWithClause(ast.with);
   const branches = collectUnionBranches(ast);
+  /** `(WITH d AS (…) SELECT …) UNION …` の WITH は、括弧の中のブランチだけのもの */
+  const isBranchWith = (branchAst: any) => branches.length > 1 && Boolean(branchAst.with && branchAst.parentheses_symbol);
+  const outerCtes = isBranchWith(ast) ? [] : ctes;
   let main = applyCtesToQuery(buildSelectParsed(branches[0].ast), ctes);
   main.rawSql = rawSql;
 
@@ -2057,7 +2153,9 @@ function parseSelectQuery(ast: any, rawSql: string): ParsedQuery {
     }
 
     main.unionBranches = branches.map((branch, index) => {
-      let branchQuery = applyCtesToQuery(buildSelectParsed(branch.ast), ctes);
+      const branchCtes =
+        index === 0 ? ctes : isBranchWith(branch.ast) ? [...outerCtes, ...parseWithClause(branch.ast.with)] : outerCtes;
+      let branchQuery = applyCtesToQuery(buildSelectParsed(branch.ast), branchCtes);
       if (last && branch.ast === lastAst) {
         branchQuery = {
           ...branchQuery,
@@ -2721,7 +2819,7 @@ export function parseOracleQuery(sql: string): ParseResult {
       attachOrderSiblings(attachTableModifiers(extendParsedQuerySpansOverOuterJoinMarks(
         trimParsedQuerySpanEnds(
           shiftParsedQuerySpans(
-            remapParsedQuerySpansWithRemovedClauses(processedToOriginal, query, trimmed, removedClauseSpans),
+            remapParsedQuerySpansWithRemovedClauses(processedToOriginal, labelNestedCteReferences(query), trimmed, removedClauseSpans),
             leadingTrim,
           ),
           sql,
@@ -2767,6 +2865,13 @@ export function parseOracleQuery(sql: string): ParseResult {
       },
     };
   } catch (err) {
+    // 式や括弧の入れ子をたどる途中でスタックが足りなくなった（AND や OR を何千もつないだ SQL など）
+    if (err instanceof RangeError) {
+      return {
+        success: false,
+        error: { message: 'つないだ条件か入れ子が多すぎて、解析できませんでした。条件の一部を外すか、同じ列を比べる OR を IN (…) にまとめると、解析できることがあります' },
+      };
+    }
     const message = err instanceof Error ? err.message : 'SQLの解析に失敗しました';
     const rawSpan = processedToInputForError
       ? syntaxErrorSpan(err, processedToInputForError, sql)
