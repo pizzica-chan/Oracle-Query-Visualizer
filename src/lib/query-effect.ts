@@ -352,13 +352,16 @@ function describeUnionCombination(query: ParsedQuery): string[] {
   return operators.length > 1 ? [...notes, '集合演算は、括弧が無ければ上から順に適用される'] : notes;
 }
 
-/** 集合演算子ごとの説明。MINUS と INTERSECT は、重複の無い行を返す */
+/** 集合演算子ごとの説明。ALL の無い MINUS と INTERSECT は、重複の無い行を返す */
 const SET_OPERATOR_NOTES: Record<string, string> = {
   'UNION ALL': 'UNION ALL — 前の結果に、この SELECT の結果をそのまま縦に連結（重複も残る）',
   UNION: 'UNION — 前の結果に、この SELECT の結果を縦に連結し、完全に同じ行は1行にまとめる',
   MINUS: 'MINUS — 前の結果から、この SELECT の結果にもある行を除く（残った行の重複は1行にまとめる）',
+  'MINUS ALL': 'MINUS ALL — 前の結果から、この SELECT の結果にもある行を 1 行につき 1 行ずつ除く（同じ行が前に 3 行、この SELECT に 1 行あれば、2 行残る）',
   EXCEPT: 'EXCEPT — 前の結果から、この SELECT の結果にもある行を除く（残った行の重複は1行にまとめる）',
+  'EXCEPT ALL': 'EXCEPT ALL — 前の結果から、この SELECT の結果にもある行を 1 行につき 1 行ずつ除く（同じ行が前に 3 行、この SELECT に 1 行あれば、2 行残る）',
   INTERSECT: 'INTERSECT — 前の結果とこの SELECT の結果の両方にある行だけを残す（重複は1行にまとめる）',
+  'INTERSECT ALL': 'INTERSECT ALL — 前の結果とこの SELECT の結果の両方にある行だけを残す（同じ行は、前とこの SELECT のうち少ないほうの行数だけ残る）',
 };
 
 const JOIN_SCOPE: Record<string, (left: string, right: string, condition: string) => string> = {
@@ -527,10 +530,13 @@ function describeOperationTarget(query: ParsedQuery): QueryEffectSection | null 
     return {
       kind: 'target',
       title: '表示対象',
-      lines: query.columns.map((col) => ({
-        text: formatSelectColumnLine(col, query.tables),
-        sourceSpan: col.sourceSpan,
-      })),
+      lines: [
+        ...query.columns.map((col) => ({
+          text: formatSelectColumnLine(col, query.tables),
+          sourceSpan: col.sourceSpan,
+        })),
+        ...(query.windows ?? []).map((w) => ({ text: `WINDOW ${w.text}` })),
+      ],
     };
   }
 

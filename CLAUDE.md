@@ -86,11 +86,15 @@ node-sql-parser に **Oracle 専用ビルドは無い**。全方言を実測し�
 
 - **node-sql-parser は WHERE・ON・HAVING の中で AND と OR を同じ優先順位として左から結び付ける**（`a OR b AND c` が `(a OR b) AND c` になる）。`parseOracleQuery` が `astify` の直後に `logical-precedence.ts` で組み直している。AST を自分で `astify` する経路を足すときも、この組み直しを通す。Oracle の `||` は文字列の連結なので、論理演算として扱わない（パーサーは比較より強く結び付け、連結として正しく読む）。
 
-- **`parser.ts` はモジュールレベルの可変状態を持つ**（`nodeCounter` / `naturalJoinStarts` / `outerJoinMarkers` / `hierarchicalClauses` / `rowLimits` / `optimizerHints` / `nullsOrders` / `processedSql` / `castTypes` / `aggregateClauses` / `rangeFrameStarts` / `renamedFunctions` / `embeddedSubqueryAsts` / `maskedProcessed` / `maskedProcessedFor`）。`parseOracleQuery` の先頭の `resetIds()` で毎回全消しする前提なので、解析を並行化したり再入させたりすると壊れる。変数を足したら、`resetIds()` とこの一覧の両方に足す。
+- **`parser.ts` はモジュールレベルの可変状態を持つ**（`nodeCounter` / `naturalJoinStarts` / `outerJoinMarkers` / `hierarchicalClauses` / `rowLimits` / `optimizerHints` / `nullsOrders` / `processedSql` / `castTypes` / `aggregateClauses` / `windowParts` / `keywordForms` / `renamedFunctions` / `embeddedSubqueryAsts` / `maskedProcessed` / `maskedProcessedFor`）。`parseOracleQuery` の先頭の `resetIds()` で毎回全消しする前提なので、解析を並行化したり再入させたりすると壊れる。変数を足したら、`resetIds()` とこの一覧の両方に足す。
 
 - **前処理で取り除いた句は空白に置き換わり、AST の `loc` 範囲の外に出る**。どの SELECT に属するかは `recordsOwnedBySelect()` が「SELECT の範囲 + 後続の空白」で判定している。`selectRange()` の空白ぶんの延長を外すと、`FETCH FIRST` や `CONNECT BY` が末尾のクエリから外れて拾われなくなる。式の位置（`loc`）も後ろの空白まで延びるので、取り除いた句の後ろに別の句が続くと、元の SQL の位置に戻したときに、式の範囲が取り除いた句まで入る（`WHERE a = 1 START WITH … CONNECT BY … ORDER SIBLINGS BY …` の `a = 1`）。`remapParsedQuerySpansWithRemovedClauses` が句の始まりで切っているので、新しく句を取り除くときは、その範囲を parser.ts の `removedClauseSpans` に足す。空白に置き換えるのは `blankOut()` だけにする（空白にした範囲を `blankedSpans` に残し、`preprocess-removed.test.ts` が記録と照らし合わせる）。テストは取り除いた句の後ろに別の句が続く形で書く（句で終わる SQL では起きない）。
 
-- **長さを変えない書き換えを優先する**。`(+)` → 空白、`"Name"` → 別の引用記号、ヒントの `+` → 空白、ウィンドウ枠の `RANGE` → `ROWS `（後ろに空白 1 つ）は、いずれも**同じ長さ**に置き換えているので位置対応表がずれない。長さが変わる書き換え（`q'[…]'`、`UNIQUE`→`DISTINCT`、CAST の型名、`DELETE` への `FROM` 補完、`SET a = DEFAULT` の引用、バックスラッシュの二重化、`SUM(DISTINCT a)` の括弧、`VARIANCE` の仮の名前、`#`・`$`・日本語を含む識別子の引用）は `spliceProcessed()` を通し、記録済みの位置を `adjustRecordedPositions()` で補正する。**長さの変わる書き換えを追加するなら、位置を記録する処理より後ろに置く**。
+- **長さを変えない書き換えを優先する**。`(+)` → 空白、`"Name"` → 別の引用記号、ヒントの `+` → 空白、`^=` → `!=` は、いずれも**同じ長さ**に置き換えているので位置対応表がずれない。長さが変わる書き換え（`q'[…]'`、`UNIQUE`→`DISTINCT`、CAST の型名、`DELETE` への `FROM` 補完、`SET a = DEFAULT` の引用、バックスラッシュの二重化、`SUM(DISTINCT a)` の括弧、`VARIANCE` の仮の名前、`#`・`$`・日本語を含む識別子と MySQL の予約語の名前の引用、下の仮の関数）は `spliceProcessed()` を通し、記録済みの位置を `adjustRecordedPositions()` で補正する。**長さの変わる書き換えを追加するなら、位置を記録する処理より後ろに置く**。
+
+- **式の中に語の入る書き方は、仮の関数にして読む**（`keyword-forms.ts`）。`CAST(a AS VARCHAR2(10 CHAR))` を `QV_FORM_0_(a)` にして SQL パーサーに読ませ、parser.ts の `case 'function'` が、引数の間に語を戻して表示する。中の式は引数として残るので、表の参照も位置も失わない。読めない関数や演算子が見つかったら、`UNSUPPORTED_SYNTAX` に足す前に、`callOperands` か `suffixAt` に足せないかを見る。`VALUE`・`KEY` は列の名前にもよく使うので、JSON の関数の中だけで語として読む。
+
+- **MySQL の予約語も、Oracle では名前に使える**（`rank`・`key`・`range`・`left` など）。`isReservedWordAsName`（sql-preprocess.ts）が、名前として書いた所を引用する。`LEFT`・`FETCH`・`PARTITION` のように Oracle の構文でも使う語は、値か別名を書く所にあるときだけ引用する。
 
 - **`(+)` の向きを取り違えない**。`(+)` が付いた側が「行を補われる（NULL で埋まる）側」。`a.x = b.y(+)` は `a LEFT JOIN b`。逆にすると図と説明が両方とも嘘になる。
 

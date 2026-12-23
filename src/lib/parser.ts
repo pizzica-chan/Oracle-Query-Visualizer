@@ -20,7 +20,7 @@ import {
   type ExprText,
 } from './expr-text';
 import { NO_JOIN_CONDITION, formatJoinConditionExpr } from './join-condition';
-import { fixLogicalOperatorPrecedence } from './logical-precedence';
+import { fixLogicalOperatorPrecedence, splitMergedArguments } from './logical-precedence';
 import { displayIdentifier, findQualifierReferences, findUnclosedLiteral, isWordChar, maskLiteralsAndComments, readBalancedParenEnd } from './sql-lex';
 import {
   extendParsedQuerySpansOverOuterJoinMarks,
@@ -30,6 +30,7 @@ import {
   shiftParsedQuerySpans,
   trimParsedQuerySpanEnds,
   type AggregateClauseInfo,
+  type WindowPartsInfo,
   type CastTypeInfo,
   type HierarchicalClauseInfo,
   type NullsOrderInfo,
@@ -78,10 +79,12 @@ let nullsOrders: NullsOrderInfo[] = [];
 let castTypes: CastTypeInfo[] = [];
 /** 取り除いた WITHIN GROUP (…) / KEEP (…)（位置は前処理後 SQL 上）。表示で関数の後ろに戻す */
 let aggregateClauses: AggregateClauseInfo[] = [];
-/** ウィンドウ枠の RANGE を ROWS に置き換えた位置（前処理後 SQL 上）。表示で RANGE に戻す */
-let rangeFrameStarts: number[] = [];
+/** 前処理で OVER (…) と WINDOW 句から取り除いた、枠ともとにするウィンドウの名前 */
+let windowParts: WindowPartsInfo[] = [];
 /** 前処理で置き換えた関数名（大文字の仮の名前 → 元の名前） */
 let renamedFunctions = new Map<string, string>();
+/** 前処理で仮の関数に置き換えた書き方の、引数の前・間・後ろの語（keyword-forms.ts） */
+let keywordForms = new Map<string, string[]>();
 /**
  * exprToString が要約したサブクエリの AST。いま組み立てているクエリの分だけを持つ
  * （collectEmbeddedSubqueries がクエリごとに差し替える）
@@ -107,8 +110,9 @@ function resetIds(): void {
   nullsOrders = [];
   castTypes = [];
   aggregateClauses = [];
-  rangeFrameStarts = [];
+  windowParts = [];
   renamedFunctions = new Map();
+  keywordForms = new Map();
   embeddedSubqueryAsts = [];
   maskedProcessed = '';
   maskedProcessedFor = '';
@@ -275,18 +279,6 @@ function formatCastTarget(target: any): string {
 }
 
 /**
- * ウィンドウ枠。`ROWS BETWEEN a AND b` は BETWEEN の二項式、
- * `ROWS UNBOUNDED PRECEDING` は { type: 'rows', expr } の形で来る
- */
-function formatWindowFrame(frame: any): ExprText {
-  if (!frame) return EMPTY_EXPR;
-  if (frame.type !== 'binary_expr' && typeof frame.type === 'string' && frame.expr) {
-    return x`${frame.type} ${exprToText(frame.expr)}`;
-  }
-  return exprToText(frame);
-}
-
-/**
  * CAST の変換先として元の SQL に書いた型（`NUMBER(10, 2)`）。前処理で MySQL の型名（DECIMAL）に
  * 書き換えてから読むので、式の直後の AS の位置で書き換えた記録を探して戻す。
  * パーサーは文字列・NULL・CASE 式・CAST に位置を返さないので、CAST の中がそれらのときは位置で探せない。
@@ -334,14 +326,16 @@ function trailingAggregateClause(node: any): ExprText {
   return record ? exprForText(` ${record.text}`, undefined, findQualifierReferences) : EMPTY_EXPR;
 }
 
-/** 関数の OVER 句の枠を、前処理で RANGE から ROWS に置き換えたか */
-function hasRangeFrame(node: any): boolean {
+/** 関数の OVER 句の括弧から、前処理で取り除いた枠と名前。引数の中の関数の OVER と取り違えないよう、括弧が閉じきった所のものを選ぶ */
+function overClauseParts(node: any): WindowPartsInfo | undefined {
   const start = node?.loc?.start?.offset;
   const end = node?.loc?.end?.offset;
-  if (typeof start !== 'number' || typeof end !== 'number') return false;
-  return rangeFrameStarts.some(
-    (pos) => pos > start && pos < end && /\bOVER\b/i.test(maskNonCode(processedSql.slice(start, pos))),
-  );
+  if (typeof start !== 'number' || typeof end !== 'number') return undefined;
+  return windowParts.find((r) => {
+    if (r.processedPos <= start || r.processedPos >= end) return false;
+    const before = maskNonCode(processedSql.slice(start, r.processedPos));
+    return /\bOVER\s*$/i.test(before) && before.split('(').length === before.split(')').length;
+  });
 }
 
 /** ORDER BY の 1 項目（式と ASC / DESC と NULLS FIRST / LAST）。ownerAst は nullsOrderFor に渡す */
@@ -354,11 +348,16 @@ function formatOrderItem(o: any, ownerAst?: any): ExprText {
 function formatOverClause(over: any, node?: any): ExprText {
   const named = over?.as_window_specification;
   // `OVER w`（WINDOW 句で定義した名前の参照）は文字列で来る
-  if (typeof named === 'string') return plainExpr(named ? ` OVER ${named}` : '');
+  if (typeof named === 'string') return plainExpr(named ? ` OVER ${displayIdentifier(named)}` : '');
   const spec = named?.window_specification;
-  if (!spec) return plainExpr(named?.name ? ` OVER ${named.name}` : '');
+  if (!spec) return plainExpr(named?.name ? ` OVER ${displayIdentifier(named.name)}` : '');
+  return x` OVER (${formatWindowSpec(spec, overClauseParts(node))})`;
+}
 
+/** ウィンドウの中身（PARTITION BY・ORDER BY・枠）。removed は前処理で取り除いた枠と名前 */
+function formatWindowSpec(spec: any, removed: WindowPartsInfo | undefined): ExprText {
   const parts: ExprText[] = [];
+  if (removed?.base) parts.push(plainExpr(removed.base));
   const partitionBy = toArray<any>(spec.partitionby)
     .map((p: any) => exprToText(p?.expr ?? p))
     .filter((e) => e.text);
@@ -370,14 +369,40 @@ function formatOverClause(over: any, node?: any): ExprText {
   if (orderBy.length > 0) parts.push(x`ORDER BY ${joinExpr(orderBy, ', ')}`);
 
   // 枠（ROWS BETWEEN 1 PRECEDING AND CURRENT ROW など）は集計する行の範囲を決める。落とすと別の集計に見える
-  const rangeFrame = hasRangeFrame(node);
-  const frame = mapPlainText(formatWindowFrame(spec.window_frame_clause), (s, index) => {
-    const upper = s.toUpperCase();
-    return rangeFrame && index === 0 ? upper.replace(/^ROWS\b/, 'RANGE') : upper;
-  });
-  if (frame.text) parts.push(frame);
+  if (removed?.frame) parts.push(exprForText(removed.frame, undefined, findQualifierReferences));
 
-  return x` OVER (${joinExpr(parts, ' ')})`;
+  return joinExpr(parts, ' ');
+}
+
+/** WINDOW 句。`OVER w` の計算の範囲はここで決まるので、落とすと何を計算するかが分からない */
+function parseWindows(ast: any): SqlFragment[] | undefined {
+  const entries = toArray<any>(ast.window?.expr);
+  if (entries.length === 0) return undefined;
+  const removed = windowClauseParts(ast);
+  const windows = entries.flatMap((entry: any, index: number): SqlFragment[] => {
+    const spec = entry?.as_window_specification?.window_specification;
+    if (!entry?.name || !spec) return [];
+    const text = x`${displayIdentifier(String(entry.name))} AS (${formatWindowSpec(spec, removed[index])})`;
+    return [{ text: text.text, exprs: { text } }];
+  });
+  return windows.length > 0 ? windows : undefined;
+}
+
+/** WINDOW 句の項目ごとの、前処理で取り除いた枠と名前。項目は位置を持たないので、SQL の括弧を数える */
+function windowClauseParts(ast: any): Array<WindowPartsInfo | undefined> {
+  const range = selectRange(ast);
+  if (!range) return [];
+  const masked = maskedProcessedSql();
+  let opens: number[] | null = null;
+  let depth = 0;
+  for (let i = range.start; i < range.end; i += 1) {
+    if (masked[i] === '(') {
+      if (depth === 0) opens?.push(i);
+      depth += 1;
+    } else if (masked[i] === ')') depth -= 1;
+    else if (depth === 0 && keywordAt(masked, i, 'WINDOW')) opens = [];
+  }
+  return (opens ?? []).map((open) => windowParts.find((r) => r.processedPos === open));
 }
 
 /** 式に付く COLLATE。表示から外すと、照合順序を変えた比較が普通の比較と同じ式に見える */
@@ -456,8 +481,18 @@ function exprToTextCore(node: any): ExprText {
           x`${exprToText(node.left)} ${node.operator} ${exprToText(betweenBounds[0])} AND ${exprToText(betweenBounds[1])}`,
         );
       }
+      // IN の値の並びには parentheses が付かないので、括弧を書き足す。落とすと `CASE WHEN a IN (1, 2) THEN …` が
+      // `CASE WHEN a IN 1, 2 THEN …` になる。サブクエリ 1 つなら、要約が括弧付きなので足さない
+      const inValues =
+        /^(?:NOT\s+)?IN$/i.test(String(node.operator ?? '')) && node.right?.type === 'expr_list' && !node.right.parentheses
+          ? toArray<any>(node.right.value)
+          : null;
+      const right =
+        inValues && !(inValues.length === 1 && extractSubquerySelectAst(inValues[0]))
+          ? x`(${joinExpr(inValues.map((a: any) => exprToText(a)), ', ')})`
+          : exprToText(node.right);
       // ESCAPE を落とすと LIKE の意味が変わって見える
-      return wrap(x`${exprToText(node.left)} ${node.operator} ${exprToText(node.right)}${formatEscapeClause(node)}`);
+      return wrap(x`${exprToText(node.left)} ${node.operator} ${right}${formatEscapeClause(node)}`);
     }
     case 'unary_expr':
       return wrap(x`${node.operator} ${exprToText(node.expr)}`);
@@ -469,6 +504,11 @@ function exprToTextCore(node: any): ExprText {
       // `pkg.f(x)` の pkg はパッケージ（またはスキーマ）の名前で、表の参照ではない
       const fnName = resolveFunctionName(node.name);
       const rawArgs = extractFunctionArgs(node);
+      const words = keywordForms.get(fnName);
+      if (words) {
+        const written = words.map((word, i) => x`${word}${i < rawArgs.length ? exprToText(rawArgs[i]) : ''}`);
+        return x`${joinExpr(written, '')}${trailingAggregateClause(node)}${formatOverClause(node.over, node)}`;
+      }
       // 前処理で仮の名前にした集約（VARIANCE）の `DISTINCT(a)` は、元の `VARIANCE(DISTINCT a)` の形に戻す。
       // Oracle に DISTINCT という関数は無いので、この形は前処理が作ったものだけ
       const distinctArg = rawArgs.length === 1 ? rawArgs[0] : undefined;
@@ -578,7 +618,8 @@ function summarizeSingleSelect(ast: any): string {
 
 function normalizeSetOp(op: string | undefined): string {
   if (!op) return 'UNION';
-  return op.replace(/\s+/g, ' ').trim().toUpperCase();
+  // DISTINCT は書かないときと同じ（Oracle Database 23ai Free が受け付ける）
+  return op.replace(/\s+/g, ' ').trim().toUpperCase().replace(/ DISTINCT$/, '');
 }
 
 function collectUnionBranches(root: any): Array<{ ast: any; unionOp?: string }> {
@@ -645,7 +686,7 @@ function compoundSelectRange(ast: any): { start: number; end: number } | null {
   const lastRange = last === ast ? null : selectRange(last);
   let end = Math.max(range.end, lastRange?.end ?? range.end);
   // 括弧で囲んだ最後のブランチの後ろの行制限句（`(…) UNION (…) FETCH FIRST 3 ROWS ONLY`）も全体のもの
-  const tail = last !== ast && last?.parentheses_symbol ? compoundTailRowLimit(last) : undefined;
+  const tail = last === ast ? parenthesizedSelectTailRowLimit(ast) : last?.parentheses_symbol ? compoundTailRowLimit(last) : undefined;
   if (tail) end = Math.max(end, tail.processedPos + 1);
   return { start: range.start, end };
 }
@@ -732,7 +773,21 @@ interface RowLimitFields {
 
 function rowLimitForAst(ast: any): RowLimitFields {
   const [limit] = recordsOwnedBySelect(ast, rowLimits);
-  return rowLimitFields(limit);
+  return rowLimitFields(limit ?? parenthesizedSelectTailRowLimit(ast));
+}
+
+/**
+ * `(SELECT …) ORDER BY a FETCH FIRST 3 ROWS ONLY` のように、括弧で囲んだ SELECT の外に書いた行制限句。
+ * `x IN (SELECT …) ORDER BY y FETCH …` の行制限句は外側の SELECT のものなので、括弧の前が文か括弧の始まりのときだけ見る
+ */
+function parenthesizedSelectTailRowLimit(ast: any): RowLimitInfo | undefined {
+  const start = locStartOffset(ast);
+  if (!ast?.parentheses_symbol || ast._next || start == null) return undefined;
+  const masked = maskedProcessedSql();
+  if (!/^(?:[\s(]*\()?\s*\(\s*$|\(\s*\(\s*$/.test(masked.slice(0, start))) return undefined;
+  const tail = compoundTailRowLimit(ast);
+  const between = tail && masked.slice(ast.loc.end.offset, tail.processedPos);
+  return between !== undefined && /^\s*\)\s*(?:ORDER\s+BY\b[^]*)?$/i.test(between) ? tail : undefined;
 }
 
 function rowLimitFields(limit: RowLimitInfo | undefined): RowLimitFields {
@@ -1850,6 +1905,7 @@ function buildSelectParsedCore(ast: any): ParsedQuery {
     where,
     having,
     columns: fillMissingColumnSpans(parseColumns(ast.columns), ast),
+    windows: parseWindows(ast),
     groupBy,
     orderBy,
     ...rowLimitForAst(ast),
@@ -2224,10 +2280,29 @@ const UNSUPPORTED_SYNTAX: Array<{ pattern: RegExp; message: string }> = [
   { pattern: /(?:\bFROM|\bJOIN|,)\s*\(\s*VALUES\b/i, message: 'FROM 句の (VALUES …)（値を並べて表にする書き方）は未対応です' },
   // WITH 句に書く PL/SQL の FUNCTION / PROCEDURE の宣言
   { pattern: /^\s*WITH\s+(?:FUNCTION|PROCEDURE)\b/i, message: 'WITH 句の FUNCTION / PROCEDURE（PL/SQL の宣言）は未対応です' },
-  // パーサーは「,」の後ろの項目が無いエラーにするので、余分な「,」を消すように案内してしまう
-  { pattern: /\bON\s+OVERFLOW\s+(?:TRUNCATE|ERROR)\b/i, message: 'LISTAGG の ON OVERFLOW 句は未対応です' },
-  // パーサーは ALL の位置の構文エラーにする。UNION ALL は読める
-  { pattern: /\b(?:INTERSECT|MINUS|EXCEPT)\s+ALL\b/i, message: 'INTERSECT ALL / MINUS ALL / EXCEPT ALL は未対応です' },
+  // flashback_query_clause の VERSIONS。AS OF は読める
+  {
+    pattern: /(?:\bFROM|\bJOIN|,)\s*[^\s,()]+\s+VERSIONS\s+(?:PERIOD\s+FOR|BETWEEN)\b/i,
+    message: 'VERSIONS BETWEEN（行の変更の履歴を読む書き方）は未対応です',
+  },
+  { pattern: /(?:\bFROM|\bJOIN)\s+ONLY\s*\(/i, message: 'FROM ONLY (ビュー)（下位のビューの行を除く書き方）は未対応です' },
+  { pattern: /\bLIKE[C24]\b/i, message: 'LIKEC / LIKE2 / LIKE4 は未対応です' },
+  // コレクションの条件と演算（「Multiset Conditions」「Multiset Operators」）と、オブジェクト型の条件（「IS OF type Condition」）
+  {
+    pattern: /\bMEMBER\s+OF\b|\bSUBMULTISET\b|\bMULTISET\s+(?:UNION|INTERSECT|EXCEPT)\b|\bIS\s+(?:NOT\s+)?A\s+SET\b/i,
+    message: 'コレクションの条件と演算（MEMBER OF・SUBMULTISET・MULTISET UNION・IS A SET など）は未対応です',
+  },
+  // オブジェクト型の列の属性（「Object Access Expressions」）。表の列は schema.table.column の 3 つまで
+  {
+    pattern: /(?<![\p{L}\p{N}_$#.])\p{L}[\p{L}\p{N}_$#]*(?:\s*\.\s*\p{L}[\p{L}\p{N}_$#]*){3,}(?![\p{L}\p{N}_$#]|\s*[.(])/u,
+    message: '「.」を 3 つ以上続けた名前（オブジェクト型の列の属性）は未対応です',
+  },
+  { pattern: /\)\s*OVERLAPS\s*\(/i, message: 'OVERLAPS（期間が重なるかを調べる条件）は未対応です' },
+  { pattern: /\bIS\s+(?:NOT\s+)?OF\b/i, message: 'IS OF（オブジェクトの型を調べる条件）は未対応です' },
+  {
+    pattern: /\bIS\s+(?:NOT\s+)?JSON\s*(?:\(|(?:STRICT|LAX|VALUE|ARRAY|OBJECT|SCALAR|ALLOW|DISALLOW|WITH|WITHOUT|FORMAT|VALIDATE)\b)/i,
+    message: 'IS JSON の後ろの STRICT や WITH UNIQUE KEYS などの指定は未対応です',
+  },
   { pattern: /\bWHERE\s+CURRENT\s+OF\b/i, message: 'WHERE CURRENT OF（PL/SQL のカーソルが指す行を更新・削除する書き方）は未対応です' },
   { pattern: /\bXMLTABLE\s*\(|\bJSON_TABLE\s*\(/i, message: 'XMLTABLE / JSON_TABLE は未対応です' },
   {
@@ -2240,10 +2315,6 @@ const UNSUPPORTED_SYNTAX: Array<{ pattern: RegExp; message: string }> = [
     pattern:
       /\)\s*(?:SEARCH\s+(?:DEPTH|BREADTH)\s+FIRST\s+BY|CYCLE\s+[^;()]*?\bSET\s+[^;()=]*?\bTO\b)/i,
     message: '再帰的な WITH の SEARCH 句と CYCLE 句は未対応です',
-  },
-  {
-    pattern: /\b(?:ROWS|RANGE)\s+(?:BETWEEN\s+)?INTERVAL\b|\bAND\s+INTERVAL\b[^)]*\b(?:PRECEDING|FOLLOWING)\b/i,
-    message: 'ウィンドウ枠の境界に INTERVAL を書く形（RANGE INTERVAL … PRECEDING）は未対応です',
   },
   { pattern: /\bRETURNING\b[^;]*\bINTO\b/i, message: 'RETURNING … INTO 句は未対応です' },
   // error_logging_clause（LOG ERRORS [INTO 表] [(式)] [REJECT LIMIT …]）。Oracle Database 23ai の SQL 言語リファレンスの UPDATE・DELETE。
@@ -2280,6 +2351,44 @@ function statementAsts(node: any, out: any[] = [], seen = new Set<any>()): any[]
     if (key !== 'loc') statementAsts(value, out, seen);
   }
   return out;
+}
+
+/** 前処理で空白にした INTERSECT・MINUS・EXCEPT の ALL を、構文木の演算子に戻す。allStarts は演算子の始まり */
+function restoreSetOperatorAll(ast: any, allStarts: readonly number[]): void {
+  if (allStarts.length === 0) return;
+  const masked = maskedProcessedSql();
+  for (const node of statementAsts(ast)) {
+    const nextStart = node._next?.loc?.start.offset;
+    // 次の SELECT の前には、演算子と、SELECT を囲む括弧だけがある
+    const before = nextStart === undefined ? null : /(?:INTERSECT|MINUS|EXCEPT)[\s(]*$/i.exec(masked.slice(0, nextStart));
+    if (before && allStarts.includes(before.index)) node.set_op = `${node.set_op} all`;
+  }
+}
+
+/**
+ * 集合演算でない SELECT の、_orderby に入った ORDER BY を、その SELECT のものにする。
+ * SQL パーサーは WINDOW 句の後ろの ORDER BY と、`(SELECT …) ORDER BY …` のように括弧の外に書いたものを、
+ * 集合演算の全体に掛かるものと同じ所に入れる。そのままだと、並び順が画面から消える
+ */
+function mergeTrailingOrder(ast: any): void {
+  const masked = maskedProcessedSql();
+  for (const node of statementAsts(ast)) {
+    if (node.type !== 'select' || node._next) continue;
+    if (recordsOwnedBySelect(node, rowLimits).length > 0 && (node._orderby ? node.parentheses_symbol : parenthesizedSelectTailRowLimit(node))) {
+      throw new Error('行数を制限した SELECT を括弧で囲み、その後ろにさらに ORDER BY や FETCH FIRST を書く書き方（(SELECT … FETCH FIRST 5 ROWS ONLY) ORDER BY a）には対応していません');
+    }
+    if (!node._orderby) continue;
+    node.orderby = node._orderby;
+    delete node._orderby;
+    if (!node.loc || node.parentheses_symbol) continue;
+    // SELECT の範囲に後ろの ORDER BY を入れる。前処理で取り除いた行制限句も、範囲で SELECT を見分ける
+    let end = node.loc.end.offset;
+    for (let depth = 0; end < masked.length && masked[end] !== ';'; end += 1) {
+      if (masked[end] === '(') depth += 1;
+      else if (masked[end] === ')' && --depth < 0) break;
+    }
+    node.loc = { ...node.loc, end: { ...node.loc.end, offset: end } };
+  }
 }
 
 /** 1 つの問い合わせのブロックの中で、条件に合う AST のノードを探す。サブクエリ（別の SELECT）の中には入らない */
@@ -2399,7 +2508,7 @@ const CLAUSE_WORD_AFTER = String.raw`(?!\s+(?:FROM|WHERE|GROUP|ORDER|HAVING|UNIO
  * いずれも Oracle Database 23 SQL Language Reference で確かめた。論理演算は
  * NOT・AND・OR だけ（「Logical Conditions」）、INTERVAL の値は引用符で囲む（構文図 interval_day_to_second）、
  * GROUP BY に WITH ROLLUP は無い（構文図 group_by_clause・rollup_cube_clause）。group は位置を示す部分。
- * 集合演算の後ろの DISTINCT と <=> は、Oracle Database 23ai Free が受け付ける（実行して確かめた。<=> は 23ai からの、
+ * <=> は、Oracle Database 23ai Free が受け付ける（実行して確かめた。23ai からの、
  * ベクトルのコサイン距離の演算子で、SQL Language Reference の「Shorthand Operators for Distances」にある）。
  * Oracle に無いとは書かず、対応していないと書く
  */
@@ -2411,11 +2520,6 @@ const MYSQL_ONLY_SYNTAX: Array<{ pattern: RegExp; message: (m: RegExpExecArray) 
   },
   { pattern: /&&/, message: () => '「&&」は Oracle にありません。AND と書いてください' },
   { pattern: /(?<![\p{L}\p{N}_$#"])#/u, message: () => '「#」は Oracle ではコメントになりません。コメントは -- か /* */ で書いてください' },
-  {
-    pattern: /\b(UNION|INTERSECT|MINUS|EXCEPT)\s+DISTINCT\b/i,
-    message: (m) =>
-      `「${m[0].replace(/\s+/g, ' ').toUpperCase()}」には対応していません。DISTINCT を消しても、重複をまとめる ${m[1]!.toUpperCase()} になります`,
-  },
   { pattern: /\bSTRAIGHT_JOIN\b/i, message: () => '「STRAIGHT_JOIN」は Oracle にありません。結合の順は /*+ LEADING(…) */ のヒントで指定してください' },
   { pattern: /\b(?:USE|FORCE|IGNORE)\s+(?:INDEX|KEY)\b/i, message: () => '索引の指定（USE INDEX など）は Oracle にありません。/*+ INDEX(…) */ のヒントで書いてください' },
   { pattern: /\bWITH\s+ROLLUP\b/i, message: () => '「WITH ROLLUP」は Oracle にありません。GROUP BY ROLLUP (…) と書いてください' },
@@ -2557,6 +2661,7 @@ export function parseOracleQuery(sql: string): ParseResult {
     const processedToOriginal = preprocessResult.processedToOriginal;
     processedToInputForError = processedToOriginal.map((offset) => offset + leadingTrim);
     renamedFunctions = preprocessResult.renamedFunctions;
+    keywordForms = preprocessResult.keywordForms;
     naturalJoinStarts = preprocessResult.naturalJoinStarts;
     outerJoinMarkers = preprocessResult.outerJoinMarkers;
     hierarchicalClauses = preprocessResult.hierarchicalClauses;
@@ -2565,12 +2670,15 @@ export function parseOracleQuery(sql: string): ParseResult {
     nullsOrders = preprocessResult.nullsOrders;
     castTypes = preprocessResult.castTypes;
     aggregateClauses = preprocessResult.aggregateClauses;
-    rangeFrameStarts = preprocessResult.rangeFrameStarts;
+    windowParts = preprocessResult.windowParts;
     processedSql = preprocessed;
     const ast = parser.astify(preprocessed, {
       database: 'MySQL',
       parseOptions: { includeLocations: true },
     });
+    splitMergedArguments(ast);
+    restoreSetOperatorAll(ast, preprocessResult.setOperatorAllStarts);
+    mergeTrailingOrder(ast);
     // パーサーは WHERE などの中で AND と OR を同じ優先順位で結び付けるので、Oracle の優先順位で組み直す
     fixLogicalOperatorPrecedence(ast);
     const oracleOnly = oracleOnlyAstError(ast, sql, processedToInputForError);
@@ -3049,8 +3157,7 @@ function likelySyntaxErrorCause(
       missingSelectItemCause(sql, masked, errorStart) ??
       nestedSetOperationCause(masked) ??
       missingOperandCause(sql, masked, errorStart) ??
-      unbalancedParenCause(sql, masked, errorStart, endedEarly) ??
-      methodCallCause(sql, masked, errorStart)
+      unbalancedParenCause(sql, masked, errorStart, endedEarly)
     );
   }
   const ch = masked[index]!;
@@ -3287,28 +3394,6 @@ function missingOperandCause(
         span: { start: match.index, end: match.index + Math.max(1, word.length) },
       };
     }
-  }
-  return null;
-}
-
-/**
- * 関数の結果に続けてメソッドを呼ぶ書き方（`XMLAGG(…).getClobVal()`）。SQL パーサーは読めず、`.` でエラーにする
- */
-function methodCallCause(
-  sql: string,
-  masked: string,
-  errorStart: number,
-): { message: string; span: SourceSpan } | null {
-  const re = /\)(\s*)\.\s*[\p{L}_][\p{L}\p{N}_$#]*\s*\(/gu;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(masked)) !== null) {
-    const dot = match.index + 1 + match[1]!.length;
-    if (dot !== errorStart) continue;
-    const at = lineColumnAt(sql, dot);
-    return {
-      message: `${at.line} 行 ${at.column} 列の「.」から続く、関数の結果のメソッドを呼ぶ書き方（XMLAGG(…).getClobVal() など）には対応していません`,
-      span: { start: dot, end: dot + 1 },
-    };
   }
   return null;
 }

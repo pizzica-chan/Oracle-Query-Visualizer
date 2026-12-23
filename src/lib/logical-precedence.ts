@@ -74,6 +74,37 @@ function build(items: Array<AstNode | string>): AstNode {
   return items[0] as AstNode;
 }
 
+/** 値の並びの 1 項を、混ざっている前の値と分ける */
+function splitItem(item: unknown): unknown[] {
+  if (Array.isArray(item)) return item.flatMap(splitItem);
+  if (!isNode(item) || item.type !== 'binary_expr' || !(item.operator === '||' || logicalOperator(item) !== null)) return [item];
+  const before = splitItem(item.left);
+  const own = before.pop() as AstNode;
+  if (before.length > 0) {
+    item.left = own;
+    item.loc = joinLoc(own, item.right as AstNode);
+  }
+  return [...before, item];
+}
+
+/**
+ * 2 つ目からの値に書いた `||` と論理演算を、正しい値に戻す（root をその場で書き換える）。
+ * SQL パーサーは `IN (a, b || c)` を `(a, b) || c` の 1 つの値として読み、左側を配列にする
+ */
+export function splitMergedArguments(root: unknown): void {
+  const seen = new WeakSet<object>();
+  const visit = (value: unknown): void => {
+    if (!value || typeof value !== 'object' || seen.has(value)) return;
+    seen.add(value);
+    if (!Array.isArray(value)) {
+      const node = value as AstNode;
+      if (node.type === 'expr_list' && Array.isArray(node.value)) node.value = node.value.flatMap(splitItem);
+    }
+    Object.values(value).forEach(visit);
+  };
+  visit(root);
+}
+
 /** node の中の論理演算の並びを、Oracle の優先順位どおりに組み直す（node をその場で書き換える） */
 export function fixLogicalOperatorPrecedence(root: unknown): void {
   const seen = new WeakSet<object>();

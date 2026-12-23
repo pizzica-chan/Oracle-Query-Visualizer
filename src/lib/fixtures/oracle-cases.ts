@@ -480,11 +480,14 @@ ORDER SIBLINGS BY e.id`;
     },
   },
   {
-    name: '関数の結果に続けてメソッドを呼ぶ書き方は、未対応と伝える（「.」の構文エラーにしない）',
-    category: 'error',
-    sql: 'SELECT XMLAGG(XMLELEMENT("e", e.name)).getClobVal() FROM emp e',
-    expectSuccess: false,
-    errorContains: '関数の結果のメソッドを呼ぶ書き方',
+    name: '関数の結果に続けてメソッドを呼ぶ書き方を読む',
+    category: 'oracle',
+    sql: `SELECT RTRIM(XMLAGG(XMLELEMENT("e", e.name || ',') ORDER BY e.name).EXTRACT('//text()').getClobVal(), ',') FROM emp e`,
+    expectSuccess: true,
+    assert: (q) => {
+      const text = q.columns[0]?.expression;
+      if (text !== `RTRIM(XMLAGG(XMLELEMENT("e", e.name || ',') ORDER BY e.name).EXTRACT('//text()').getClobVal(), ',')`) throw new Error(text);
+    },
   },
   {
     name: 'DUAL も SQL 上の範囲を持つ（JOIN 図のノードと SQL が連動する）',
@@ -551,11 +554,53 @@ SELECT * FROM r`,
     errorContains: 'CYCLE 句',
   },
   {
-    name: 'ウィンドウ枠の境界の INTERVAL は未対応と伝える',
-    category: 'error',
-    sql: "SELECT SUM(e.sal) OVER (ORDER BY e.d RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW) s FROM emp e",
-    expectSuccess: false,
-    errorContains: 'INTERVAL',
+    name: 'ウィンドウ枠の境界の INTERVAL・式・GROUPS・EXCLUDE と、WINDOW 句の後ろの並び順と件数を読む',
+    category: 'oracle',
+    sql: `SELECT SUM(e.sal) OVER (ORDER BY e.d RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW) a,
+       SUM(e.sal) OVER (ORDER BY e.d RANGE BETWEEN UNBOUNDED PRECEDING AND (e.sal / 2) PRECEDING) b,
+       SUM(e.sal) OVER (ORDER BY e.d GROUPS 1 PRECEDING EXCLUDE TIES) c,
+       SUM(e.sal) OVER (w ORDER BY e.d) d
+FROM emp e
+WINDOW w AS (PARTITION BY e.dept_id), v AS (ORDER BY e.d RANGE UNBOUNDED PRECEDING)
+ORDER BY e.d NULLS LAST
+FETCH FIRST ROW ONLY`,
+    expectSuccess: true,
+    assert: (q) => {
+      const texts = [...q.columns.map((c) => c.expression), ...(q.windows ?? []).map((w) => w.text), ...q.orderBy.map((o) => o.text), q.limit];
+      const expected = [
+        "SUM(e.sal) OVER (ORDER BY e.d RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW)",
+        'SUM(e.sal) OVER (ORDER BY e.d RANGE BETWEEN UNBOUNDED PRECEDING AND (e.sal / 2) PRECEDING)',
+        'SUM(e.sal) OVER (ORDER BY e.d GROUPS 1 PRECEDING EXCLUDE TIES)',
+        'SUM(e.sal) OVER (w ORDER BY e.d)',
+        'w AS (PARTITION BY e.dept_id)',
+        'v AS (ORDER BY e.d RANGE UNBOUNDED PRECEDING)',
+        'e.d NULLS LAST',
+        '1',
+      ];
+      if (JSON.stringify(texts) !== JSON.stringify(expected)) throw new Error(JSON.stringify(texts));
+    },
+  },
+  {
+    name: '括弧で囲んだ SELECT の外に書いた ORDER BY と行制限句は、その SELECT のものとして読む',
+    category: 'oracle',
+    sql: 'SELECT * FROM ((SELECT e.id FROM emp e) ORDER BY id FETCH FIRST 5 ROWS ONLY) v',
+    expectSuccess: true,
+    assert: (q) => {
+      const inner = q.tables[0]?.derivedQuery;
+      if (q.limit !== undefined || inner?.limit !== '5' || inner.orderBy[0]?.text !== 'id') throw new Error(`${q.limit} ${inner?.limit}`);
+    },
+  },
+  {
+    name: 'MySQL の予約語で、Oracle では名前に使える語（rank・key・range・left など）を、列・表・別名として読む',
+    category: 'oracle',
+    sql: `SELECT e.id, RANK() OVER (ORDER BY e.sal DESC) AS rank, key, left, range + 1 schema
+FROM groups e LEFT JOIN function f ON f.id = e.id AND f.name = 'x' LEFT JOIN usage u ON u.id = e.id
+WHERE range BETWEEN 1 AND 2 AND limit = 3 ORDER BY rank`,
+    expectSuccess: true,
+    assert: (q) => {
+      const texts = [...q.columns.map((c) => (c.alias ?? c.expression).replace('e.', '')), ...q.tables.map((t) => t.table), q.orderBy[0]?.text, q.joins.length];
+      if (texts.join(' ') !== 'id rank key left schema groups function usage rank 2') throw new Error(texts.join(' '));
+    },
   },
   {
     name: 'RETURNING … INTO は未対応と伝える',
@@ -890,7 +935,6 @@ FROM employees e START WITH e.manager_no IS NULL CONNECT BY PRIOR e.emp_no = e.m
       ['NATURAL JOIN と USING', 'SELECT * FROM emp e NATURAL JOIN dept d USING (dept_id)', 'NATURAL JOIN には、ON も USING も書けません'],
       ['WHERE の集約関数（ORA-00934）', 'SELECT e.dept_id FROM emp e WHERE COUNT(*) > 1', '集約関数は WHERE に書けません'],
       ['WHERE の分析関数', 'SELECT e.id FROM emp e WHERE ROW_NUMBER() OVER (ORDER BY e.id) = 1', '分析関数（OVER (…)）は WHERE に書けません'],
-      ['UNION DISTINCT', 'SELECT id FROM t1 UNION DISTINCT SELECT id FROM t2', '「UNION DISTINCT」には対応していません'],
       ['STRAIGHT_JOIN', 'SELECT e.id FROM emp e STRAIGHT_JOIN dept d ON d.id = e.dept_id', '「STRAIGHT_JOIN」は Oracle にありません'],
       ['USE INDEX', 'SELECT e.id FROM emp e USE INDEX (ix_a) WHERE e.a = 1', '索引の指定（USE INDEX など）は Oracle にありません'],
       ['WITH ROLLUP', 'SELECT e.dept_id, COUNT(*) FROM emp e GROUP BY e.dept_id WITH ROLLUP', '「WITH ROLLUP」は Oracle にありません'],
@@ -963,18 +1007,24 @@ FROM employees e START WITH e.manager_no IS NULL CONNECT BY PRIOR e.emp_no = e.m
     expectSuccess: true,
   },
   {
-    name: 'Oracle: LISTAGG の ON OVERFLOW は、余分な「,」ではなく未対応の句としてエラーにする',
-    category: 'error',
-    sql: "SELECT LISTAGG(ename, ',' ON OVERFLOW TRUNCATE) WITHIN GROUP (ORDER BY ename) FROM emp",
-    expectSuccess: false,
-    errorContains: 'ON OVERFLOW 句は未対応です',
+    name: 'Oracle: LISTAGG の DISTINCT と ON OVERFLOW を読む',
+    category: 'oracle',
+    sql: "SELECT LISTAGG(DISTINCT ename, ',' ON OVERFLOW TRUNCATE '…' WITH COUNT) WITHIN GROUP (ORDER BY ename) FROM emp",
+    expectSuccess: true,
+    assert: (q) => {
+      const text = q.columns[0]?.expression;
+      if (text !== "LISTAGG(DISTINCT ename, ',' ON OVERFLOW TRUNCATE '…' WITH COUNT) WITHIN GROUP (ORDER BY ename)") throw new Error(text);
+    },
   },
   {
-    name: 'Oracle: MINUS ALL は、未対応の集合演算としてエラーにする',
-    category: 'error',
-    sql: 'SELECT id FROM t1 MINUS ALL SELECT id FROM t2',
-    expectSuccess: false,
-    errorContains: 'MINUS ALL / EXCEPT ALL は未対応です',
+    name: 'Oracle: MINUS ALL と INTERSECT ALL を、ALL の無い演算と見分ける',
+    category: 'oracle',
+    sql: 'SELECT id FROM t1 MINUS ALL SELECT id FROM t2 INTERSECT ALL SELECT id FROM t3 MINUS SELECT id FROM t4',
+    expectSuccess: true,
+    assert: (q) => {
+      const operators = q.unionBranches?.map((b) => b.operator ?? '').join('/');
+      if (operators !== '/MINUS ALL/INTERSECT ALL/MINUS') throw new Error(operators);
+    },
   },
   {
     name: 'Oracle: WHERE CURRENT OF は、未対応の書き方としてエラーにする',

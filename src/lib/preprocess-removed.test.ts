@@ -20,6 +20,7 @@ function recordedSpans(pre: PreprocessResult): SourceSpan[] {
     ...(pre.lockingClause ? [pre.lockingClause.sourceSpan] : []),
     ...pre.tableModifiers.map((m) => m.sourceSpan),
     ...pre.orderSiblingsSpans,
+    ...pre.windowParts.flatMap((w) => w.sourceSpans),
     // 結果の行を変えない括弧なので、作用説明には出さない
     ...pre.redundantSetOperationParens,
     // SET の項目に戻し、作用説明にも schema.table.column と出す
@@ -49,6 +50,7 @@ const REMOVED_CLAUSE_SQL = [
   'SELECT * FROM scott.emp@remote_db e',
   'SELECT * FROM ((SELECT a FROM x UNION SELECT b FROM y)) d',
   'UPDATE s.o SET s.o.v = 1',
+  "SELECT SUM(e.sal) OVER (w ORDER BY e.d RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW) FROM emp e WINDOW w AS (PARTITION BY e.dept ROWS 1 PRECEDING)",
 ];
 
 describe('前処理で取り除いたもの', () => {

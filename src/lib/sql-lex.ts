@@ -64,7 +64,8 @@ export function findQualifierReferences(text: string): QualifierReference[] {
     } else if (isWordChar(ch)) {
       let end = i + 1;
       while (end < text.length && isWordChar(text[end])) end += 1;
-      if (dotFollows(end)) references.push({ name: text.slice(i, end), start: i, end });
+      // 数字で始まる並びは `1.5` のような数値の整数の部分。Oracle の引用符なしの名前は文字で始まる
+      if (!/\d/.test(ch) && dotFollows(end)) references.push({ name: text.slice(i, end), start: i, end });
       i = end;
     } else i += 1;
   }

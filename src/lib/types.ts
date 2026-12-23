@@ -202,6 +202,8 @@ export interface ParsedQuery {
   /** 元 SQL 上のヒントコメント範囲（先頭のヒント） */
   hintSpan?: SourceSpan;
   /** 行ロックの指定（`FOR UPDATE SKIP LOCKED` など）。文の最上位の SELECT だけが持つ */
+  /** WINDOW 句で名前を付けたウィンドウ（`w AS (PARTITION BY c ORDER BY id)`）。列には `OVER w` とだけ出る */
+  windows?: SqlFragment[];
   lockingClause?: string;
   lockingClauseSpan?: SourceSpan;
   /** 階層問い合わせ */

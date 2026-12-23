@@ -142,6 +142,10 @@ npm run check:oracle  # テストで「Oracle で書ける」とした SQL と�
 - 日本語などの ASCII 以外の文字を使った引用符なしの識別子（`FROM ユーザー u`）
 - 結合条件の無い結合（カンマ結合・CROSS JOIN）は、すべての行の組み合わせ（直積）として説明します
 - GROUP BY / ORDER BY（`NULLS FIRST` / `NULLS LAST`）/ 行制限句 / DISTINCT（`UNIQUE`）
+- 式の中に語の入る関数と演算子を、書いたとおりに表示（`CAST(a AS VARCHAR2(10 CHAR))`、`TO_NUMBER(a DEFAULT 0 ON CONVERSION ERROR)`、`JSON_OBJECT('k' VALUE v)`、`LAG(a) IGNORE NULLS`、`LISTAGG(… ON OVERFLOW …)`、`a AT TIME ZONE 'UTC'`、`XMLAGG(…).getClobVal()` など）
+- 分析関数のウィンドウ枠（`ROWS` / `RANGE` / `GROUPS`、`INTERVAL` の境界、`EXCLUDE`）と `WINDOW` 句
+- `MINUS ALL` / `INTERSECT ALL` / `EXCEPT ALL`
+- MySQL の予約語でも、Oracle で名前に使える語（`rank`、`key`、`range` など）は、列・表・別名として読みます
 - 階層問い合わせ: `START WITH` / `CONNECT BY [NOCYCLE] [PRIOR]`
 - オプティマイザヒント `/*+ … */`
 
@@ -154,8 +158,7 @@ npm run check:oracle  # テストで「Oracle で書ける」とした SQL と�
 - 括弧でまとめた JOIN（`a LEFT JOIN (b JOIN c ON …) ON …`）と、集合演算の右側だけを括弧で囲む書き方（`SELECT … UNION (SELECT …)`）— SQL パーサーが一部のテーブルやブランチを読み飛ばすため、エラーにします
 - 括弧の中で集合演算をまとめる書き方（`(SELECT … MINUS SELECT …) INTERSECT SELECT …`）— SQL パーサーが読めないため、エラーにします
 - PIVOT / UNPIVOT、`GROUP BY GROUPING SETS`、MODEL 句、MATCH_RECOGNIZE、`CROSS APPLY` / `OUTER APPLY`、XMLTABLE / JSON_TABLE、FROM 句の `TABLE(…)`
-- 再帰的な WITH の `SEARCH` 句と `CYCLE` 句、UPDATE / DELETE の `RETURNING … INTO`、関数の結果に続けてメソッドを呼ぶ書き方（`XMLAGG(…).getClobVal()`）
-- ウィンドウ枠の境界に式や INTERVAL を書く形（`RANGE BETWEEN UNBOUNDED PRECEDING AND (sal/2) PRECEDING`、`RANGE INTERVAL '7' DAY PRECEDING`）
+- 再帰的な WITH の `SEARCH` 句と `CYCLE` 句、UPDATE / DELETE の `RETURNING … INTO`
 - ウィンドウ関数の専用説明（構文としては解析します）
 - 実行計画・実際の行数取得（解析・可視化のみ）
 

@@ -1,3 +1,4 @@
+import { findKeywordForms, formatKeywordText } from './keyword-forms';
 import {
   createTrailingTriviaTrimmer,
   isLineCommentStart,
@@ -131,8 +132,8 @@ export interface PreprocessResult {
   lockingClause?: LockingClauseInfo;
   /** 取り除いた WITHIN GROUP (…) / KEEP (…) の位置と、元の書き方。表示では関数の後ろに戻す */
   aggregateClauses: AggregateClauseInfo[];
-  /** ウィンドウ枠の RANGE を ROWS に置き換えた位置（前処理後 SQL 上）。表示では RANGE に戻す */
-  rangeFrameStarts: number[];
+  /** OVER (…) と WINDOW 句の括弧の中から取り除いた、枠ともとにするウィンドウの名前 */
+  windowParts: WindowPartsInfo[];
   /** preprocessed[i] の文字が元 SQL のどの位置か */
   processedToOriginal: number[];
   /**
@@ -142,6 +143,21 @@ export interface PreprocessResult {
   blankedSpans: SourceSpan[];
   /** 前処理で置き換えた関数名（大文字の仮の名前 → 元の名前）。表示では元の名前に戻す */
   renamedFunctions: Map<string, string>;
+  /** ALL を取り除いた INTERSECT・MINUS・EXCEPT の始まり（前処理後 SQL 上）。parser.ts が構文木に戻す */
+  setOperatorAllStarts: number[];
+  /** 仮の関数に置き換えた書き方（仮の名前 → 引数の前・間・後ろに書いてあった語）。表示では語を戻す（keyword-forms.ts） */
+  keywordForms: Map<string, string[]>;
+}
+
+export interface WindowPartsInfo extends ProcessedAnchor {
+  /** 括弧の始まり（前処理後 SQL 上） */
+  processedPos: number;
+  /** もとにするウィンドウの名前（`OVER (w ORDER BY b)` の w） */
+  base?: string;
+  /** 枠（`RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`） */
+  frame?: string;
+  /** 取り除いた元 SQL の範囲 */
+  sourceSpans: SourceSpan[];
 }
 
 interface ProcessState {
@@ -606,7 +622,8 @@ function collectRowLimits(state: ProcessState): RowLimitInfo[] {
       info: {
         processedPos: start,
         offset: offsetText,
-        count: countText,
+        // 件数を書かない FETCH FIRST ROW ONLY は 1 行を返す（SQL Language Reference「row_limiting_clause」）
+        count: countText ?? (groups.tail ? '1' : undefined),
         percent: Boolean(groups.percent),
         withTies: /WITH\s+TIES/i.test(groups.tail ?? ''),
         sourceSpan: originalSpanForProcessedRange(state, start, end),
@@ -873,37 +890,110 @@ function sampleRanges(masked: string): Array<{ start: number; end: number }> {
   });
 }
 
-// RANGE の後ろが境界のキーワードか数値のときだけ置き換える。INTERVAL などの式の境界はパーサが ROWS でも読めない
-const RANGE_FRAME_RE = /\bRANGE(?=\s+(?:BETWEEN\b|UNBOUNDED\b|CURRENT\s+ROW\b|\d))/gi;
+/** OVER と、WINDOW 句の `w AS` の後ろの括弧 */
+const WINDOW_SPEC_RE = /\bOVER\s*\(|\bAS\s*\((?!\s*(?:SELECT|WITH|VALUES|\()(?![\w$#]))/gi;
+/** 枠の始まり。`ORDER BY range` の列の名前と区別するため、後ろの語まで見る */
+const WINDOW_FRAME_RE =
+  /(?<![\p{L}\p{N}_$#.])(?:ROWS|RANGE|GROUPS)\s+(?!(?:ROWS|RANGE|GROUPS|ASC|DESC|NULLS)\b)(?=[^,]*\b(?:PRECEDING|FOLLOWING|CURRENT\s+ROW)\b)/iu;
+const WINDOW_FRAME_WORDS_RE =
+  /\b(?:ROWS|RANGE|GROUPS|BETWEEN|AND|UNBOUNDED|PRECEDING|FOLLOWING|CURRENT\s+ROW|EXCLUDE|NO\s+OTHERS|GROUP|TIES|INTERVAL|YEAR|MONTH|DAY|HOUR|MINUTE|SECOND)\b/gi;
+const WINDOW_BASE_NAME_RE = /^\(\s*((?!(?:PARTITION|ORDER)\s+BY\b)[\p{L}][\p{L}\p{N}_$#]*|"[^"]+")/iu;
 
 /**
- * ウィンドウ枠の RANGE を、同じ長さの `ROWS ` に置き換える。パーサは ROWS の枠しか読めない。
- * 置き換えた位置を返す。表示では RANGE に戻す（ROWS と RANGE は数える単位が違い、集計の結果が変わる）
+ * OVER (…) と WINDOW 句の括弧の中の、枠（`RANGE BETWEEN … AND CURRENT ROW`）と、もとにするウィンドウの名前（`OVER (w ORDER BY b)`）を取り除く。
+ * パーサーは ROWS の枠しか読めず、INTERVAL の境界・EXCLUDE・もとにする名前も読めない。表示では元の書き方に戻す
  */
-function rewriteRangeFrames(state: ProcessState): number[] {
-  const starts: number[] = [];
+function collectWindowParts(state: ProcessState, sql: string): WindowPartsInfo[] {
   const masked = maskNonCode(state.sql);
-  // OVER (…) の中だけを見る。外の `WHERE e.range BETWEEN 1 AND 2` の列名を書き換えない
-  const overRe = /\bOVER\s*\(/gi;
-  let over: RegExpExecArray | null;
-  while ((over = overRe.exec(masked)) !== null) {
-    const open = over.index + over[0].length - 1;
+  const records: WindowPartsInfo[] = [];
+  const blanks: Array<{ start: number; end: number }> = [];
+  for (const match of masked.matchAll(WINDOW_SPEC_RE)) {
+    const open = match.index + match[0].length - 1;
     const close = readBalancedParenEnd(masked, open);
     if (close == null) continue;
-    const inside = masked.slice(open, close);
-    RANGE_FRAME_RE.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = RANGE_FRAME_RE.exec(inside)) !== null) {
-      if (/[.\w$#]/.test(inside[match.index - 1] ?? '')) continue;
-      starts.push(open + match.index);
+    const record: WindowPartsInfo = { processedPos: open, sourceSpans: [] };
+    const take = (start: number, end: number): string => {
+      const original = originalSpanForProcessedRange(state, start, end);
+      record.sourceSpans.push(original);
+      blanks.push({ start, end });
+      return sql.slice(original.start, original.end).replace(/\s+/g, ' ');
+    };
+    const base = WINDOW_BASE_NAME_RE.exec(state.sql.slice(open, close));
+    const baseEnd = base ? open + base[0].length : open;
+    // `(rows BETWEEN …)` の rows は枠
+    const frame = WINDOW_FRAME_RE.exec(maskNestedParens(masked.slice(open + 1, close - 1)));
+    const frameStart = frame ? open + 1 + frame.index : close;
+    if (base && baseEnd <= frameStart) record.base = take(baseEnd - base[1]!.length, baseEnd);
+    if (frame) {
+      const frameEnd = open + 1 + masked.slice(open + 1, close - 1).trimEnd().length;
+      record.frame = take(frameStart, frameEnd).replace(WINDOW_FRAME_WORDS_RE, (word) => word.toUpperCase());
     }
-    overRe.lastIndex = close;
+    if (record.sourceSpans.length > 0) records.push(record);
   }
-  for (const start of starts) {
-    state.sql = `${state.sql.slice(0, start)}ROWS ${state.sql.slice(start + 5)}`;
-  }
-  return starts;
+  for (const { start, end } of blanks) blankOut(state, start, end);
+  return records;
 }
+
+/** 括弧の中を空白にする。長さは変えない */
+function maskNestedParens(masked: string): string {
+  let depth = 0;
+  return masked.replace(/[^]/g, (ch) => {
+    if (ch === ')') depth -= 1;
+    const shown = depth > 0 ? ' ' : ch;
+    if (ch === '(') depth += 1;
+    return shown;
+  });
+}
+
+/**
+ * INTERSECT・MINUS・EXCEPT の後ろの ALL と DISTINCT を空白にする。SQL パーサーは UNION の後ろのほかでは読めない。
+ * DISTINCT は書かないときと同じなので捨て、ALL は演算子の始まりの位置を返して、parser.ts が構文木に戻す
+ */
+function blankSetOperatorModifiers(state: ProcessState): number[] {
+  const allStarts: number[] = [];
+  for (const { 0: matched, 1: word, index } of maskNonCode(state.sql).matchAll(SET_OPERATOR_MODIFIER_RE)) {
+    if (word!.toUpperCase() === 'ALL') allStarts.push(index);
+    const end = index + matched.length;
+    state.sql = state.sql.slice(0, end - word!.length) + ' '.repeat(word!.length) + state.sql.slice(end);
+  }
+  return allStarts;
+}
+
+/** SQL パーサーが読めない、式の中に語の入る書き方と値を、仮の関数の呼び出しに置き換える（keyword-forms.ts） */
+function rewriteKeywordForms(state: ProcessState, sql: string): Map<string, string[]> {
+  const words = new Map<string, string[]>();
+  const upperSql = state.sql.toUpperCase();
+  const edits: Array<{ start: number; end: number; text: string; order: number }> = [];
+  findKeywordForms(state.sql).forEach(({ start, end, operands }, index) => {
+    let name = `QV_FORM_${index}_`;
+    while (upperSql.includes(name)) name += '_';
+    const parts: string[] = [];
+    let pos = start;
+    for (let k = 0; k <= operands.length; k += 1) {
+      const gapEnd = operands[k]?.start ?? end;
+      // 語は元の SQL から取る。前処理の途中の SQL では、中の NULLS LAST などが空白になっている
+      const original = gapEnd > pos ? originalSpanForProcessedRange(state, pos, gapEnd) : null;
+      parts.push(original ? formatKeywordText(sql.slice(original.start, original.end), k > 0, k < operands.length) : '');
+      const text = `${k === 0 ? `${name}(` : k < operands.length ? ',' : ''}${k === operands.length ? ')' : ''}`;
+      // 同じ位置から始まるときは、外側の書き方を先に置く
+      edits.push({ start: pos, end: gapEnd, text, order: k === 0 ? -end : 0 });
+      pos = operands[k]?.end ?? end;
+    }
+    words.set(name, parts);
+  });
+  edits.sort((a, b) => a.start - b.start || a.order - b.order);
+  for (const { start, end, text } of edits.reverse()) spliceProcessed(state, start, end, text);
+  return words;
+}
+
+/** 「等しくない」の `^=`（SQL Language Reference「Comparison Conditions」）。パーサーは読めないので、同じ意味で同じ長さの `!=` にする */
+function rewriteCaretNotEqual(state: ProcessState): void {
+  for (const { index } of maskNonCode(state.sql).matchAll(/\^=/g)) {
+    state.sql = `${state.sql.slice(0, index)}!=${state.sql.slice(index + 2)}`;
+  }
+}
+
+const SET_OPERATOR_MODIFIER_RE = /(?<![\p{L}\p{N}_$#.])(?:INTERSECT|MINUS|EXCEPT)\s+(ALL|DISTINCT)(?![\p{L}\p{N}_$#])/giu;
 
 const WITHIN_GROUP_RE = /\bWITHIN\s+GROUP\s*\(/gi;
 const KEEP_RE = /\bKEEP\s*\(/gi;
@@ -1194,10 +1284,48 @@ function escapeBackslashesInStringLiterals(state: ProcessState): void {
 const ORACLE_IDENTIFIER_RE = /\p{L}[\p{L}\p{N}\p{M}_$#]*/gu;
 
 /**
+ * MySQL の予約語で、Oracle では名前に使える語（`SELECT RANK() OVER (…) AS rank`・`key`・`range` など）。
+ * Oracle の予約語は SQL Language Reference「Oracle SQL Reserved Words」の一覧にある
+ */
+const MYSQL_RESERVED_NAMES = new Set(
+  `ACCESSIBLE ANALYZE ASENSITIVE BEFORE BIGINT BLOB CALL CASCADE CONDITION CONSTRAINT CONTINUE CONVERT CURSOR DATABASE DATABASES DAY_HOUR DEC
+  DECLARE DELAYED DESCRIBE DETERMINISTIC DISTINCTROW DIV DOUBLE EACH ELSEIF ENCLOSED ESCAPED EXIT EXPLAIN FLOAT4 FORCE FOREIGN FULLTEXT
+  FUNCTION GENERATED GET GROUPING GROUPS HIGH_PRIORITY HOUR_MINUTE IGNORE INFILE INOUT INSENSITIVE INT ITERATE JSON_TABLE KEY KEYS KILL LAG
+  LAST_VALUE LEAD LEAVE LINEAR LINES LOAD LONGBLOB LONGTEXT LOOP LOW_PRIORITY MATCH MEDIUMINT MOD MODIFIES NTH_VALUE NTILE NUMERIC OPTIMIZE
+  OPTIONALLY OUT OUTFILE PERCENT_RANK PRECISION PRIMARY PROCEDURE PURGE RANGE RANK READ READS REAL RECURSIVE REFERENCES RELEASE REPEAT
+  REPLACE REQUIRE RESTRICT RETURN ROW_NUMBER SCHEMA SCHEMAS SENSITIVE SEPARATOR SHOW SIGNAL SPATIAL SPECIFIC SQL SQLEXCEPTION SSL STARTING
+  STORED TERMINATED TINYINT UNLOCK UNSIGNED USAGE USE UTC_DATE VARYING VIRTUAL WHILE WRITE XOR YEAR_MONTH ZEROFILL BOOLEAN`.split(/\s+/),
+);
+/** Oracle でも構文に使う語。値か別名を書く所にあるときだけ、名前として読む */
+const CONTEXTUAL_NAMES = new Set(
+  'BOTH LEADING TRAILING COLLATE CROSS EXCEPT FETCH INNER INTERVAL JOIN LATERAL LEFT LIMIT NATURAL OUTER OVER PARTITION RIGHT USING WINDOW'.split(' '),
+);
+const NAME_POSITION_RE = /(?:[,(+\-/=<>|]|(?<![\w$#.])(?:SELECT|DISTINCT|WHERE|AND|OR|NOT|ON|HAVING|BY|BETWEEN|LIKE|WHEN|THEN|ELSE|SET|AS))\s*$/i;
+
+/** MySQL の予約語を、Oracle の SQL が名前として書いているか */
+function isReservedWordAsName(raw: string, masked: string, start: number, end: number): boolean {
+  const word = masked.slice(start, end).toUpperCase();
+  const contextual = CONTEXTUAL_NAMES.has(word);
+  if (!contextual && !MYSQL_RESERVED_NAMES.has(word)) return false;
+  const before = masked.slice(Math.max(0, start - 40), start);
+  const after = masked.slice(end, end + 40).trimStart();
+  // 関数の呼び出しと、文の種類を示す最初の語（CALL など）と、修飾した名前（パーサーが読める）
+  if (after.startsWith('(') || masked.slice(0, start).trim() === '' || /\.\s*$/.test(before)) return false;
+  // CAST の型。Oracle の BINARY_DOUBLE を DOUBLE に書き換えてある
+  if (word === 'DOUBLE' && after.startsWith(')') && /\bAS\s*$/i.test(before)) return false;
+  if (!contextual) return true;
+  // 文字列は伏せてあるので、直前に文字列があるときは値の後ろ
+  if (/['"`]\s*$/.test(raw.slice(0, start)) || !NAME_POSITION_RE.test(before)) return false;
+  if (word === 'PARTITION') return !/^BY\b/i.test(after);
+  if (word === 'INTERVAL') return !raw.slice(end).trimStart().startsWith("'");
+  return !(/^(?:BOTH|LEADING|TRAILING)$/.test(word) && /\bTRIM\s*\(\s*$/i.test(before));
+}
+
+/**
  * Oracle は `EMP#` や `USER$` のような識別子を許すが、パーサ側は `#` を行コメント開始として
  * 扱って**エラーも出さずに行の残りを捨てる**。引用してパーサへ渡し、名前をそのまま残す。
  * ASCII 以外の文字を含む識別子（`ユーザー`、`受注2` など）も引用する。パーサーは漢字と一部のラテン文字しか
- * 識別子に認めず、カタカナやひらがなのテーブル名で構文エラーになる。引用しても名前は変わらない
+ * 識別子に認めず、カタカナやひらがなのテーブル名で構文エラーになる。MySQL の予約語を名前に使っているときも引用する。引用しても名前は変わらない
  */
 function quoteIdentifiersWithSpecialChars(state: ProcessState): void {
   const masked = maskNonCode(state.sql);
@@ -1212,7 +1340,7 @@ function quoteIdentifiersWithSpecialChars(state: ProcessState): void {
     if (masked[match.index - 1] === ':') continue;
     const hasSpecial = word.includes('#') || word.includes('$');
     const hasNonAscii = /[^\x00-\x7f]/.test(word);
-    if (!hasSpecial && !hasNonAscii) continue;
+    if (!hasSpecial && !hasNonAscii && !isReservedWordAsName(state.sql, masked, match.index, match.index + word.length)) continue;
     // U+10000 以降（サロゲートペア）はパーサーが読めないので、パーサーのエラーに任せる
     if (/[\ud800-\udfff]/.test(word)) continue;
     targets.push({ start: match.index, end: match.index + word.length });
@@ -1650,8 +1778,12 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
   const { lockingClause, tableModifiers, orderSiblingsSpans } = stripNonStructuralClauses(state, sql);
   const aggregateClauses = stripTrailingFunctionClauses(state, sql);
   state.anchors.push(...aggregateClauses);
-  const rangeFrameStarts = rewriteRangeFrames(state);
-  state.offsetLists.push(rangeFrameStarts);
+  rewriteCaretNotEqual(state);
+  const windowParts = collectWindowParts(state, sql);
+  state.anchors.push(...windowParts);
+  const setOperatorAllStarts = blankSetOperatorModifiers(state);
+  state.offsetLists.push(setOperatorAllStarts);
+  const keywordForms = rewriteKeywordForms(state, sql);
   const castTypes = rewriteCastTypes(state);
   normalizeSelectModifiers(state);
   expandMultiColumnUpdateSet(state);
@@ -1689,7 +1821,7 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
     nullsOrders,
     castTypes,
     aggregateClauses,
-    rangeFrameStarts,
+    windowParts,
     lockingClause,
     tableModifiers,
     orderSiblingsSpans,
@@ -1698,6 +1830,8 @@ export function preprocessSqlForParser(sql: string): PreprocessResult {
     processedToOriginal: state.processedToOriginal,
     blankedSpans: state.blankedSpans,
     renamedFunctions,
+    setOperatorAllStarts,
+    keywordForms,
   };
 }
 
